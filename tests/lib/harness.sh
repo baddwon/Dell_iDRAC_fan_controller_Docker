@@ -32,6 +32,21 @@ function setup_test_context() {
   export DISABLE_THIRD_PARTY_PCIE_CARD_DELL_DEFAULT_COOLING_RESPONSE=false
   export KEEP_THIRD_PARTY_PCIE_CARD_COOLING_RESPONSE_STATE_ON_EXIT=false
   export MONITORING_ONLY_MODE=false
+  # Extra devices (extra_devices.sh) : off, and every path it reads pointed inside the case's own
+  # temporary directory, so no case reads the machine the suite runs on
+  export EXTRA_DEVICES=false
+  export DEVICES_CONF="$TEST_TEMPORARY_DIRECTORY/config/devices.conf"
+  export EXTRA_DEVICES_SYS_ROOT="$TEST_TEMPORARY_DIRECTORY/sys"
+  export UNRAID_EMHTTP="$TEST_TEMPORARY_DIRECTORY/emhttp"
+  rm -rf "$TEST_TEMPORARY_DIRECTORY/config" "$EXTRA_DEVICES_SYS_ROOT" "$UNRAID_EMHTTP"
+  # And what extra_devices.sh remembers from one check to the next
+  EXTRA_DEVICES_HELD_TEMPERATURE=""
+  EXTRA_DEVICES_HELD_NAME=""
+  EXTRA_DEVICES_LOWER_SINCE=""
+  EXTRA_DEVICES_MISSING_BOOST=0
+  EXTRA_DEVICES_PREVIOUS_DRIVING=""
+  EXTRA_DEVICES_PREVIOUS_MISSING=""
+  DEVICES_CONF_LOADED_MTIME=""
 
   # Values Dell_iDRAC_fan_controller.sh computes before entering its loop
   DECIMAL_FAN_SPEED=5

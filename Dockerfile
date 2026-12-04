@@ -40,6 +40,7 @@ LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 # The three commands are one RUN because the layer, not the filesystem, is what gets pulled : deleting
 # /var/lib/apt/lists from a later layer would hide the package lists without making this one any
 # smaller, and they would still be transferred. Merged, they are never committed in the first place.
+# nano is the editor "fan-setup" opens on devices.conf (extra devices).
 # lm-sensors is used to read the CPUs' own "high" temperature, which is the default CPU_TEMPERATURE_THRESHOLD
 # perl and libio-socket-ssl-perl are the HTTPS client : Redfish is HTTPS and the base image ships no client
 # at all - no curl, no wget, no openssl, no python3, and the perl the base image does carry is perl-base,
@@ -56,7 +57,7 @@ LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 # it is the one thing worth checking twice here : perl stays because libio-socket-ssl-perl depends on it
 # outright and because it is named, not because somebody's recommends still supplies it
 RUN apt-get update \
- && apt-get install --no-install-recommends ipmitool lm-sensors perl libio-socket-ssl-perl -y \
+ && apt-get install --no-install-recommends ipmitool lm-sensors perl libio-socket-ssl-perl nano -y \
  && rm -rf /var/lib/apt/lists/*
 
 # AGPL section 4 asks that the notices travel with every copy conveyed, and an image is a copy. They
@@ -70,8 +71,11 @@ ADD constants.sh /app/constants.sh
 ADD healthcheck.sh /app/healthcheck.sh
 ADD Dell_iDRAC_fan_controller.sh /app/Dell_iDRAC_fan_controller.sh
 ADD supervisor.sh /app/supervisor.sh
+ADD extra_devices.sh /app/extra_devices.sh
+ADD fan-setup.sh /app/fan-setup.sh
 
-RUN chmod 0755 /app/functions.sh /app/healthcheck.sh /app/Dell_iDRAC_fan_controller.sh /app/supervisor.sh
+RUN chmod 0755 /app/functions.sh /app/healthcheck.sh /app/Dell_iDRAC_fan_controller.sh /app/supervisor.sh /app/fan-setup.sh \
+ && ln -s /app/fan-setup.sh /usr/local/bin/fan-setup
 
 WORKDIR /app
 

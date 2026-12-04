@@ -1,0 +1,346 @@
+#!/bin/bash
+
+# SPDX-FileCopyrightText: 2020-2026 Tigerblue77 and the Dell iDRAC fan controller Docker image contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Extra devices (extra_devices.sh, fan-setup.sh) : discovery from /sys and Unraid, devices.conf and its
+# rescans, devices placed on the CPU fan curve, the hysteresis, the missing-device escalation, and the
+# kill switch that leaves the controller exactly as it was. Every path read is under the case's own
+# temporary directory (see setup_test_context).
+
+# shellcheck source=../../extra_devices.sh
+source "$REPO_ROOT/extra_devices.sh"
+
+# --- fixtures : the R730XD this was written for -----------------------------------------------------
+
+# Usage : make_hwmon $N $NAME $DEVICE_DIRECTORY "$MILLIDEGREES[:$CRIT[:$MAX]]"
+function make_hwmon() {
+  local -r DIRECTORY="$EXTRA_DEVICES_SYS_ROOT/class/hwmon/hwmon$1"
+  mkdir -p "$DIRECTORY" "$3"
+  echo "$2" > "$DIRECTORY/name"
+  ln -sfn "$3" "$DIRECTORY/device"
+  local INPUT CRITICAL MAXIMUM
+  IFS=: read -r INPUT CRITICAL MAXIMUM <<< "$4"
+  echo "$INPUT" > "$DIRECTORY/temp1_input"
+  [ -n "$CRITICAL" ] && echo "$CRITICAL" > "$DIRECTORY/temp1_crit"
+  [ -n "$MAXIMUM" ] && echo "$MAXIMUM" > "$DIRECTORY/temp1_max"
+}
+
+# Usage : make_nvme $N $SERIAL $MILLIDEGREES
+function make_nvme() {
+  local -r CONTROLLER="$EXTRA_DEVICES_SYS_ROOT/devices/pci0000:80/0000:82:0$1.0/nvme/nvme$1"
+  mkdir -p "$CONTROLLER" "$EXTRA_DEVICES_SYS_ROOT/class/nvme"
+  echo "$2" > "$CONTROLLER/serial"
+  echo "INTEL SSDPE2KX020T8                     " > "$CONTROLLER/model"
+  ln -sfn "$CONTROLLER" "$EXTRA_DEVICES_SYS_ROOT/class/nvme/nvme$1"
+  make_hwmon "$1" nvme "$CONTROLLER" "$3:79850:69850"
+}
+
+function make_pci_card() {
+  local -r DEVICE="$EXTRA_DEVICES_SYS_ROOT/devices/pci0000:80/$2"
+  mkdir -p "$DEVICE" "$EXTRA_DEVICES_SYS_ROOT/bus/pci/devices"
+  echo "$3" > "$DEVICE/class"
+  ln -sfn "$DEVICE" "$EXTRA_DEVICES_SYS_ROOT/bus/pci/devices/$2"
+  make_hwmon "$1" "$4" "$DEVICE" "$5"
+}
+
+# Usage : make_block sdX $SERIAL
+function make_block() {
+  mkdir -p "$EXTRA_DEVICES_SYS_ROOT/block/$1/device"
+  printf '\x00\x80\x00\x14      %s' "$2" > "$EXTRA_DEVICES_SYS_ROOT/block/$1/device/vpd_pg80"
+}
+
+# Usage : given_unraid_disks "name|id|temp"...
+function given_unraid_disks() {
+  mkdir -p "$UNRAID_EMHTTP/smart"
+  : > "$UNRAID_EMHTTP/disks.ini"
+  local SPEC NAME ID TEMPERATURE
+  for SPEC in "$@"; do
+    IFS='|' read -r NAME ID TEMPERATURE <<< "$SPEC"
+    printf '["%s"]\nidx="0"\nname="%s"\nid="%s"\ntemp="%s"\n' "$NAME" "$NAME" "$ID" "$TEMPERATURE" >> "$UNRAID_EMHTTP/disks.ini"
+  done
+}
+
+function given_the_r730xd() {
+  make_nvme 0 PHLJ2530000V2P0BGN 41850
+  make_nvme 1 PHLJ253000192P0BGN 45850
+  make_pci_card 2 0000:84:00.0 0x030000 i915 49000
+  make_pci_card 3 0000:00:1f.2 0x010601 ahci 30000
+  make_block sdh ZTN04YY4
+  make_block sdl S0M045B5
+  make_block sdm S0M42EC0
+  given_unraid_disks \
+    "parity|ST12000NM001G-2MV103_ZTN04YY4|22" \
+    "disk1|ST12000NM001G-2MV103_ZTN0W2JN|*" \
+    "disk7||*" \
+    "cache|INTEL_SSDPE2KX020T8_PHLJ253000192P0BGN|46" \
+    "cache2|INTEL_SSDPE2KX020T8_PHLJ2530000V2P0BGN|42" \
+    "frigate|ST600MM0006_S0M42EC0_35000c5007ed96637|45" \
+    "frigate2|ST600MM0006_S0M045B5_35000c5005f936cdf|41" \
+    "flash|SanDisk_Cruzer_Fit_4C53-0:0|*"
+  printf 'Current Drive Temperature:     45 C\nDrive Trip Temperature:        60 C\n' > "$UNRAID_EMHTTP/smart/frigate"
+  printf 'Current Drive Temperature:     41 C\nDrive Trip Temperature:        60 C\n' > "$UNRAID_EMHTTP/smart/frigate2"
+}
+
+# The R730XD's curve : ramp from 40°C, Dell above 70°C
+function given_the_cpu_scale() {
+  CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=40
+  CPU_TEMPERATURE_THRESHOLD=70
+}
+
+function given_the_flex_bay_enabled() {
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  sed -i '/^\[group hdd\]/,/^critical/ { s/^enabled .*/enabled   = yes/; s/^start .*/start     = 35/; s/^critical .*/critical  = 55/ }' "$DEVICES_CONF"
+  load_devices_conf
+}
+
+FAKE_NOW=1000000
+function extra_devices_now() { echo "$FAKE_NOW"; }
+
+# --- discovery ------------------------------------------------------------------------------------
+
+function test_discovery_finds_every_device_once_and_by_serial() {
+  given_the_r730xd
+  local -r FOUND=$(discover_extra_devices)
+
+  assert_contains "$FOUND" "serial:PHLJ253000192P0BGN|nvme|cache|INTEL SSDPE2KX020T8|hwmon|79||45" "an NVMe pool : hwmon reading, Unraid name"
+  assert_contains "$FOUND" "pci:0000:84:00.0|gpu|i915 (0000:84:00.0)|i915|hwmon|||49"
+  assert_contains "$FOUND" "serial:S0M42EC0|hdd|frigate|ST600MM0006|unraid|60||45" "a SAS drive and its trip temperature"
+  assert_contains "$FOUND" "serial:ZTN0W2JN|hdd|disk1|ST12000NM001G-2MV103|" "a drive sysfs does not name is still found, its serial read out of Unraid's id"
+  assert_contains "$FOUND" "|spun down"
+  assert_not_contains "$FOUND" "flash"
+  assert_not_contains "$FOUND" "disk7" "an empty slot is not a device"
+  assert_not_contains "$FOUND" "ahci" "a storage controller is not a card to cool for"
+  assert_equals "1" "$(grep -c PHLJ253000192P0BGN <<< "$FOUND")" "the NVMe pool is listed once, not twice"
+}
+
+function test_discovery_without_unraid_still_finds_the_cards() {
+  make_nvme 0 PHLJ2530000V2P0BGN 41850
+  local -r FOUND=$(discover_extra_devices)
+  assert_contains "$FOUND" "serial:PHLJ2530000V2P0BGN|nvme|nvme0|"
+  assert_not_contains "$FOUND" "|hdd|"
+}
+
+# --- devices.conf ---------------------------------------------------------------------------------
+
+function test_the_first_scan_writes_every_group_disabled_with_the_worst_limit() {
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  load_devices_conf
+
+  assert_equals "no no no no" "${EXTRA_GROUP_ENABLED[hdd]} ${EXTRA_GROUP_ENABLED[nvme]} ${EXTRA_GROUP_ENABLED[gpu]} ${EXTRA_GROUP_ENABLED[other]}"
+  assert_equals "55 35" "${EXTRA_GROUP_CRITICAL[hdd]} ${EXTRA_GROUP_START[hdd]}" \
+    "the SATA drives publish nothing, so the 55°C default is lower than the SAS drives' 60°C"
+  assert_equals "79 54" "${EXTRA_GROUP_CRITICAL[nvme]} ${EXTRA_GROUP_START[nvme]}" "every NVMe drive publishes 79°C, so 79°C it is"
+  assert_contains "$(cat "$DEVICES_CONF")" "[device serial:S0M42EC0]"
+  assert_contains "$(cat "$DEVICES_CONF")" "#  Hard drives (SATA and SAS)"
+}
+
+function test_a_rescan_keeps_what_the_user_set_adds_new_devices_and_marks_missing_ones() {
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  sed -i 's/^enabled   = no/enabled   = yes/' "$DEVICES_CONF"
+  sed -i '/^\[device serial:S0M42EC0\]/,/^status/ s/^critical .*/critical            = 50/' "$DEVICES_CONF"
+
+  given_unraid_disks "parity|ST12000NM001G-2MV103_ZTN04YY4|22" "disk1|ST12000NM001G-2MV103_ZTN0W2JN|*" "frigate|ST600MM0006_S0M42EC0_x|45" "newdisk|WDC_WD40EFRX-68N_WD-NEW123|30"
+  local -r CHANGES=$(rescan_extra_devices)
+  load_devices_conf
+
+  assert_contains "$CHANGES" "added   serial:WD-NEW123"
+  assert_contains "$CHANGES" "missing serial:S0M045B5"
+  assert_equals "yes" "${EXTRA_GROUP_ENABLED[hdd]}" "a group the user enabled stays enabled"
+  assert_equals "50" "${EXTRA_DEVICE_CRITICAL[serial:S0M42EC0]}" "a limit the user set is kept"
+  assert_equals "missing" "${EXTRA_DEVICE_STATUS[serial:S0M045B5]}" "a removed drive is kept, marked missing"
+  assert_equals "group" "${EXTRA_DEVICE_ENABLED[serial:WD-NEW123]}"
+}
+
+function test_devices_conf_reads_comments_spaces_and_blank_values() {
+  mkdir -p "$(dirname "$DEVICES_CONF")"
+  printf '# comment\n\n[group hdd]\nenabled = yes   # trailing\n  start=30\ncritical =  50\n[device serial:ABC]\nname = my drive\ngroup = hdd\ncritical =\n' > "$DEVICES_CONF"
+  load_devices_conf
+
+  assert_equals "yes 30 50" "${EXTRA_GROUP_ENABLED[hdd]} ${EXTRA_GROUP_START[hdd]} ${EXTRA_GROUP_CRITICAL[hdd]}"
+  assert_equals "my drive" "${EXTRA_DEVICE_NAME[serial:ABC]}"
+  assert_equals "yes|30|50" "$(extra_device_settings serial:ABC)" "a blank device value follows its group"
+}
+
+# --- the curve ------------------------------------------------------------------------------------
+
+function test_a_hot_device_is_placed_on_the_cpu_scale_and_drives_the_curve() {
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  refresh_extra_devices
+
+  # frigate at 45°C on a 35 -> 55°C range is half way, so half way along 40 -> 70°C : 55°C
+  compute_temperature_for_the_fan_curve 33
+  assert_equals "55" "$TEMPERATURE_FOR_THE_FAN_CURVE"
+  assert_equals "frigate 45°C" "$EXTRA_DEVICES_DRIVING"
+
+  compute_temperature_for_the_fan_curve 60
+  assert_equals "60" "$TEMPERATURE_FOR_THE_FAN_CURVE" "a hotter CPU keeps the last word"
+  assert_empty "$EXTRA_DEVICES_DRIVING"
+}
+
+function test_a_device_at_its_critical_temperature_is_overheating() {
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  given_unraid_disks "parity|ST12000NM001G-2MV103_ZTN04YY4|22" "frigate|ST600MM0006_S0M42EC0_x|56" "frigate2|ST600MM0006_S0M045B5_x|41"
+  refresh_extra_devices
+  OVERHEATING_CPUS_AND_TEMPERATURES=()
+
+  assert_command_succeeds "56°C is over 55°C" is_any_extra_device_overheating
+  assert_contains "${OVERHEATING_CPUS_AND_TEMPERATURES[*]}" "frigate 56"
+}
+
+function test_a_fall_waits_then_steps_down_and_a_rise_is_immediate() {
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  refresh_extra_devices
+  compute_temperature_for_the_fan_curve 33
+  assert_equals "55" "$TEMPERATURE_FOR_THE_FAN_CURVE"
+
+  given_unraid_disks "parity|ST12000NM001G-2MV103_ZTN04YY4|22" "frigate|ST600MM0006_S0M42EC0_x|37" "frigate2|ST600MM0006_S0M045B5_x|37"
+  refresh_extra_devices
+  compute_temperature_for_the_fan_curve 33
+  assert_equals "55" "$TEMPERATURE_FOR_THE_FAN_CURVE" "a fall is not followed at once"
+  FAKE_NOW=$((FAKE_NOW + 299))
+  compute_temperature_for_the_fan_curve 33
+  assert_equals "55" "$TEMPERATURE_FOR_THE_FAN_CURVE" "nor before five minutes"
+  FAKE_NOW=$((FAKE_NOW + 1))
+  compute_temperature_for_the_fan_curve 33
+  assert_equals "52" "$TEMPERATURE_FOR_THE_FAN_CURVE" "then one 3°C step"
+  FAKE_NOW=$((FAKE_NOW + 300))
+  compute_temperature_for_the_fan_curve 33
+  assert_equals "49" "$TEMPERATURE_FOR_THE_FAN_CURVE" "and another five minutes later"
+
+  given_unraid_disks "parity|ST12000NM001G-2MV103_ZTN04YY4|22" "frigate|ST600MM0006_S0M42EC0_x|45" "frigate2|ST600MM0006_S0M045B5_x|41"
+  refresh_extra_devices
+  compute_temperature_for_the_fan_curve 33
+  assert_equals "55" "$TEMPERATURE_FOR_THE_FAN_CURVE" "a rise is followed at once"
+}
+
+function test_a_missing_device_raises_the_fans_ten_percent_per_check_up_to_100() {
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  given_unraid_disks "parity|ST12000NM001G-2MV103_ZTN04YY4|22" "frigate|ST600MM0006_S0M42EC0_x|40"
+  refresh_extra_devices
+
+  compute_fan_speed_with_missing_device_escalation 50
+  assert_equals "60" "$FAN_SPEED_WITH_ESCALATION"
+  compute_fan_speed_with_missing_device_escalation 50
+  assert_equals "70" "$FAN_SPEED_WITH_ESCALATION"
+  local I
+  for I in 1 2 3 4 5 6; do compute_fan_speed_with_missing_device_escalation 50; done
+  assert_equals "100" "$FAN_SPEED_WITH_ESCALATION" "never above 100%"
+
+  given_the_r730xd
+  refresh_extra_devices
+  compute_fan_speed_with_missing_device_escalation 50
+  assert_equals "50" "$FAN_SPEED_WITH_ESCALATION" "back to the curve once it reads again"
+}
+
+function test_stale_unraid_readings_count_as_missing() {
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  touch -d "@$((FAKE_NOW - 3600))" "$UNRAID_EMHTTP/disks.ini"
+  refresh_extra_devices
+  assert_contains "${EXTRA_DEVICES_MISSING[*]}" "frigate"
+}
+
+function test_spun_down_drives_are_cool_not_missing() {
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  given_unraid_disks "parity|ST12000NM001G-2MV103_ZTN04YY4|*" "disk1|ST12000NM001G-2MV103_ZTN0W2JN|*" "frigate|ST600MM0006_S0M42EC0_x|*" "frigate2|ST600MM0006_S0M045B5_x|*"
+  refresh_extra_devices
+  assert_equals "0" "${#EXTRA_DEVICES_MISSING[@]}"
+  compute_temperature_for_the_fan_curve 33
+  assert_equals "33" "$TEMPERATURE_FOR_THE_FAN_CURVE"
+}
+
+function test_the_kill_switch_leaves_everything_to_the_cpus() {
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  export EXTRA_DEVICES=false
+  refresh_extra_devices
+  compute_temperature_for_the_fan_curve 33
+  compute_fan_speed_with_missing_device_escalation 50
+  OVERHEATING_CPUS_AND_TEMPERATURES=()
+
+  assert_equals "33" "$TEMPERATURE_FOR_THE_FAN_CURVE"
+  assert_equals "50" "$FAN_SPEED_WITH_ESCALATION"
+  assert_command_fails "nothing can overheat that is not read" is_any_extra_device_overheating
+}
+
+# --- the whole controller -------------------------------------------------------------------------
+
+function given_the_controller_runs_on_the_r730xd() {
+  provide_a_host_serial_to_the_controller "5N7XXX2"
+  simulate_server "PowerEdge R730xd" --cpus 2 --cpu-temperatures "33 33"
+  export MOCK_IPMITOOL_FRU_OUTPUT
+  MOCK_IPMITOOL_FRU_OUTPUT=$(make_fru_output --model "PowerEdge R730xd" --serial "5N7XXX2")
+  export FAN_SPEED=50 HIGH_FAN_SPEED=75 CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION=40 CPU_TEMPERATURE_THRESHOLD=70
+}
+
+function test_the_controller_runs_the_curve_on_a_hot_flex_bay() {
+  given_the_controller_runs_on_the_r730xd
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+
+  local -r OUTPUT=$(run_controller)
+
+  # 45°C counts as 55°C, which the 40 -> 70°C, 50 -> 75% curve puts at 62%
+  assert_contains "$OUTPUT" "Extra devices: Enabled"
+  assert_contains "$OUTPUT" "frigate (serial:S0M42EC0): start 35°C, critical 55°C"
+  assert_contains "$OUTPUT" "User interpolated fan profile (62%)"
+  assert_not_equals "0" "$(count_ipmitool_calls_matching "$FAN_SPEED_COMMAND 0x3e")" "62% is 0x3e"
+}
+
+function test_the_controller_hands_the_fans_to_dell_for_a_critical_device() {
+  given_the_controller_runs_on_the_r730xd
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  given_unraid_disks "parity|ST12000NM001G-2MV103_ZTN04YY4|22" "frigate|ST600MM0006_S0M42EC0_x|56" "frigate2|ST600MM0006_S0M045B5_x|41"
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "frigate temperature is too high"
+  assert_not_equals "0" "$(count_ipmitool_calls_matching "$DELL_DEFAULT_FAN_CONTROL_COMMAND")"
+  assert_equals "0" "$(count_ipmitool_calls_matching "$FAN_SPEED_COMMAND")" "no user speed while a device is critical"
+}
+
+function test_the_controller_writes_devices_conf_on_first_start() {
+  given_the_controller_runs_on_the_r730xd
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "first start, discovering devices"
+  assert_contains "$OUTPUT" "none enabled yet"
+  assert_contains "$(cat "$DEVICES_CONF")" "[device serial:S0M42EC0]"
+}
+
+function test_the_controller_refuses_devices_it_cannot_prove_are_its_own() {
+  simulate_server "PowerEdge R730xd" --cpus 2 --cpu-temperatures "33 33"
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "Extra devices: Disabled, this container could not be shown to run on the server it cools"
+  assert_not_equals "0" "$(count_ipmitool_calls_matching "$FAN_SPEED_COMMAND 0x05")" "the CPUs alone, as without the feature"
+}
+
+function test_the_controller_is_unchanged_with_the_kill_switch_off() {
+  simulate_server "PowerEdge R730xd" --cpus 2 --cpu-temperatures "33 33"
+  given_the_r730xd
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "Extra devices: Disabled"
+  assert_not_equals "0" "$(count_ipmitool_calls_matching "$FAN_SPEED_COMMAND 0x05")"
+  [ -e "$DEVICES_CONF" ] && fail "nothing is written with the switch off"
+  return 0
+}

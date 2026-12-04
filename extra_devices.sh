@@ -1,0 +1,576 @@
+#!/bin/bash
+
+# SPDX-FileCopyrightText: 2020-2026 Tigerblue77 and the Dell iDRAC fan controller Docker image contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Extra devices : drives, NVMe, GPUs and other PCIe cards whose temperature feeds the controller's own
+# fan curve. An integration, not a second controller :
+#
+#   - EXTRA_DEVICES=false (the default) leaves the controller exactly as it is without this file.
+#   - Each enabled device has two points, START and CRITICAL, placed on the CPU scale :
+#     START on CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION, CRITICAL on CPU_TEMPERATURE_THRESHOLD.
+#     The hottest of the CPUs and of those placed readings is what the HIGH_FAN_SPEED ramp follows.
+#   - A device at or above its CRITICAL hands the fans to Dell, as a CPU over its threshold does.
+#   - The CPUs keep the last word : their own reading and their own threshold are never changed.
+#   - Hysteresis : a rise applies at once ; a fall must hold EXTRA_DEVICES_STEP_DOWN_DELAY seconds, then
+#     the device reading handed to the curve drops by EXTRA_DEVICES_STEP_DOWN_DEGREES, and so on.
+#   - An enabled device whose temperature can no longer be read raises the fan speed by
+#     EXTRA_DEVICES_MISSING_DEVICE_STEP percent on every check, up to 100%, until it reads again or a
+#     rescan marks it missing.
+#
+# Devices are described in DEVICES_CONF, written by "fan-setup" (first start, or on demand) and edited
+# by hand or through "fan-setup". Kept out of functions.sh so a fork carrying it merges upstream cleanly.
+
+DEVICES_CONF="${DEVICES_CONF:-/config/devices.conf}"
+EXTRA_DEVICES_SYS_ROOT="${EXTRA_DEVICES_SYS_ROOT:-/sys}"
+UNRAID_EMHTTP="${UNRAID_EMHTTP:-/unraid/emhttp}"
+EXTRA_DEVICES_STEP_DOWN_DELAY="${EXTRA_DEVICES_STEP_DOWN_DELAY:-300}"
+EXTRA_DEVICES_STEP_DOWN_DEGREES="${EXTRA_DEVICES_STEP_DOWN_DEGREES:-3}"
+EXTRA_DEVICES_MISSING_DEVICE_STEP="${EXTRA_DEVICES_MISSING_DEVICE_STEP:-10}"
+# Unraid rewrites disks.ini every poll (Settings > Disk Settings > Tunable (poll_attributes)) : older than
+# this, its readings are not trusted
+EXTRA_DEVICES_UNRAID_MAX_AGE="${EXTRA_DEVICES_UNRAID_MAX_AGE:-300}"
+
+# group -> "CRITICAL SPAN" : the CRITICAL used when no member publishes one, and how far below CRITICAL
+# the START sits by default
+function extra_device_group_defaults() {
+  case "$1" in
+    hdd)   echo "55 20" ;;
+    nvme)  echo "75 25" ;;
+    gpu)   echo "90 30" ;;
+    other) echo "90 30" ;;
+  esac
+}
+
+readonly EXTRA_DEVICE_GROUPS="hdd nvme gpu other"
+
+function extra_device_group_title() {
+  case "$1" in
+    hdd)   echo "Hard drives (SATA and SAS)" ;;
+    nvme)  echo "NVMe drives" ;;
+    gpu)   echo "GPUs" ;;
+    other) echo "Other PCIe devices" ;;
+  esac
+}
+
+function is_extra_devices_enabled() {
+  [ "${EXTRA_DEVICES:-false}" == "true" ]
+}
+
+# --- reading the hardware -------------------------------------------------------------------------
+
+function trimmed() {
+  local VALUE="$1"
+  VALUE="${VALUE#"${VALUE%%[![:space:]]*}"}"
+  echo "${VALUE%"${VALUE##*[![:space:]]}"}"
+}
+
+# A sysfs attribute, printable characters only, without surrounding spaces
+function read_trimmed() {
+  local VALUE
+  VALUE=$(tr -dc '[:print:]' < "$1" 2>/dev/null) || return 0
+  trimmed "$VALUE"
+}
+
+# The hwmon directory whose device is the given sysfs device path, or nothing
+function hwmon_directory_of_device() {
+  local -r DEVICE="$(readlink -f "$1" 2>/dev/null)"
+  local DIRECTORY
+  for DIRECTORY in "$EXTRA_DEVICES_SYS_ROOT"/class/hwmon/*; do
+    [ "$(readlink -f "$DIRECTORY/device" 2>/dev/null)" == "$DEVICE" ] && { echo "$DIRECTORY"; return; }
+  done
+}
+
+# The hottest temp*_input of an hwmon directory, in whole °C
+function hwmon_hottest_temperature() {
+  local INPUT RAW HOTTEST=""
+  for INPUT in "$1"/temp*_input; do
+    RAW=$(cat "$INPUT" 2>/dev/null) || continue
+    [[ "$RAW" =~ ^-?[0-9]+$ ]] || continue
+    RAW=$((RAW / 1000))
+    if [ -z "$HOTTEST" ] || (( RAW > HOTTEST )); then HOTTEST=$RAW; fi
+  done
+  echo "$HOTTEST"
+}
+
+# The lowest limit an hwmon directory publishes in a given attribute (crit, max), in whole °C
+function hwmon_lowest_limit() {
+  local FILE RAW LOWEST=""
+  for FILE in "$1"/temp*_"$2"; do
+    RAW=$(cat "$FILE" 2>/dev/null) || continue
+    if ! [[ "$RAW" =~ ^[0-9]+$ ]] || (( RAW <= 0 )); then continue; fi
+    RAW=$((RAW / 1000))
+    if [ -z "$LOWEST" ] || (( RAW < LOWEST )); then LOWEST=$RAW; fi
+  done
+  echo "$LOWEST"
+}
+
+# One line per drive Unraid knows : name|id|temperature. Empty slots (no id) and the flash drive are left
+# out, the flash never reporting a temperature
+function unraid_disks() {
+  local -r INI="$UNRAID_EMHTTP/disks.ini"
+  [ -r "$INI" ] || return 0
+  awk '
+    function flush() { if (name != "" && id != "" && name != "flash") print name "|" id "|" temp }
+    /^\[/ { flush(); name=$0; gsub(/^\["?|"?\]$/, "", name); id=""; temp=""; next }
+    /^id=/ { id=$0; sub(/^id="/, "", id); sub(/"$/, "", id) }
+    /^temp=/ { temp=$0; sub(/^temp="/, "", temp); sub(/"$/, "", temp) }
+    END { flush() }' "$INI"
+}
+
+function unraid_disks_age() {
+  local MODIFIED
+  MODIFIED=$(stat -c %Y "$UNRAID_EMHTTP/disks.ini" 2>/dev/null) || return
+  local NOW
+  NOW=$(extra_devices_now)
+  echo $(( NOW - MODIFIED ))
+}
+
+function extra_devices_now() {
+  date +%s
+}
+
+# The serial inside one of Unraid's ids, "<model>_<serial>" or "<model>_<serial>_<wwn>" : the last field
+# once a trailing WWN (a long hexadecimal number) is dropped. Used only when sysfs names no serial
+function serial_from_unraid_id() {
+  local ID="$1"
+  local -r LAST="${ID##*_}"
+  if [[ "$ID" == *_*_* && "$LAST" =~ ^[0-9a-fA-F]{15,}$ ]]; then ID="${ID%_*}"; fi
+  echo "${ID##*_}"
+}
+
+# The "Drive Trip Temperature" a SAS drive publishes, from Unraid's SMART cache
+function unraid_drive_trip_temperature() {
+  sed -n 's/^Drive Trip Temperature:[[:space:]]*\([0-9]\{1,3\}\) C.*/\1/p' "$UNRAID_EMHTTP/smart/$1" 2>/dev/null | head -1
+}
+
+# --- discovery ------------------------------------------------------------------------------------
+
+# Every device this container can read a temperature of, one per line :
+#   id|group|name|model|source|published critical|published start|current temperature
+# id is serial:<serial> for drives and pci:<address> for cards, which survive a reboot and a slot change.
+# A drive that both hwmon and Unraid report (an NVMe pool) is listed once, read from hwmon, named by Unraid
+function discover_extra_devices() {
+  local -A SEEN=()
+  local -A UNRAID_NAME_OF_SERIAL=()
+  local LINE NAME ID TEMPERATURE SERIAL CONTROLLER HWMON MODEL CRITICAL
+
+  # Serials sysfs knows, to find them inside Unraid's "model_serial[_wwn]" ids
+  local -a KNOWN_SERIALS=()
+  for CONTROLLER in "$EXTRA_DEVICES_SYS_ROOT"/class/nvme/nvme*; do
+    [ -r "$CONTROLLER/serial" ] && KNOWN_SERIALS+=("$(read_trimmed "$CONTROLLER/serial")")
+  done
+  local BLOCK
+  for BLOCK in "$EXTRA_DEVICES_SYS_ROOT"/block/sd*; do
+    [ -r "$BLOCK/device/vpd_pg80" ] && KNOWN_SERIALS+=("$(read_trimmed "$BLOCK/device/vpd_pg80")")
+  done
+
+  while IFS='|' read -r NAME ID TEMPERATURE; do
+    [ -n "$NAME" ] || continue
+    SERIAL=""
+    for LINE in "${KNOWN_SERIALS[@]}"; do
+      [ -n "$LINE" ] && [[ "$ID" == *"$LINE"* ]] && { SERIAL=$LINE; break; }
+    done
+    [ -n "$SERIAL" ] || SERIAL=$(serial_from_unraid_id "$ID")
+    UNRAID_NAME_OF_SERIAL[$SERIAL]=$NAME
+  done <<< "$(unraid_disks)"
+
+  # NVMe : hwmon gives the temperature and both limits
+  for CONTROLLER in "$EXTRA_DEVICES_SYS_ROOT"/class/nvme/nvme*; do
+    [ -r "$CONTROLLER/serial" ] || continue
+    SERIAL=$(read_trimmed "$CONTROLLER/serial")
+    MODEL=$(read_trimmed "$CONTROLLER/model")
+    HWMON=$(hwmon_directory_of_device "$CONTROLLER/device")
+    [ -n "$HWMON" ] || HWMON=$(hwmon_directory_of_device "$CONTROLLER")
+    [ -n "$HWMON" ] || continue
+    CRITICAL=$(hwmon_lowest_limit "$HWMON" crit)
+    NAME="${UNRAID_NAME_OF_SERIAL[$SERIAL]:-$(basename "$CONTROLLER")}"
+    echo "serial:$SERIAL|nvme|$NAME|$MODEL|hwmon|$CRITICAL||$(hwmon_hottest_temperature "$HWMON")"
+    SEEN[$SERIAL]=1
+  done
+
+  # GPUs and other PCIe cards : any hwmon chip sitting on a PCI device other than storage
+  local DIRECTORY DEVICE CLASS ADDRESS GROUP CHIP
+  for DIRECTORY in "$EXTRA_DEVICES_SYS_ROOT"/class/hwmon/*; do
+    DEVICE=$(readlink -f "$DIRECTORY/device" 2>/dev/null) || continue
+    CLASS=$(cat "$DEVICE/class" 2>/dev/null) || continue
+    ADDRESS=$(basename "$DEVICE")
+    [[ "$ADDRESS" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || continue
+    case "$CLASS" in
+      0x03*) GROUP=gpu ;;
+      0x01*) continue ;;
+      *) GROUP=other ;;
+    esac
+    [ -n "$(hwmon_hottest_temperature "$DIRECTORY")" ] || continue
+    CHIP=$(read_trimmed "$DIRECTORY/name")
+    CRITICAL=$(hwmon_lowest_limit "$DIRECTORY" crit)
+    TEMPERATURE=$(hwmon_hottest_temperature "$DIRECTORY")
+    echo "pci:$ADDRESS|$GROUP|$CHIP ($ADDRESS)|$CHIP|hwmon|$CRITICAL||$TEMPERATURE"
+  done
+
+  # Hard drives : Unraid's own readings, and the trip temperature a SAS drive publishes
+  while IFS='|' read -r NAME ID TEMPERATURE; do
+    [ -n "$NAME" ] || continue
+    SERIAL=""
+    for LINE in "${KNOWN_SERIALS[@]}"; do
+      [ -n "$LINE" ] && [[ "$ID" == *"$LINE"* ]] && { SERIAL=$LINE; break; }
+    done
+    [ -n "$SERIAL" ] || SERIAL=$(serial_from_unraid_id "$ID")
+    [ -n "${SEEN[$SERIAL]:-}" ] && continue
+    SEEN[$SERIAL]=1
+    MODEL=${ID%%_"$SERIAL"*}
+    [ "$TEMPERATURE" == "*" ] && TEMPERATURE="spun down"
+    echo "serial:$SERIAL|hdd|$NAME|$MODEL|unraid|$(unraid_drive_trip_temperature "$NAME")||$TEMPERATURE"
+  done <<< "$(unraid_disks)"
+}
+
+# --- devices.conf ---------------------------------------------------------------------------------
+
+# Loads DEVICES_CONF into EXTRA_GROUP_* and EXTRA_DEVICE_* maps. Lines are "key = value", a "#" starts a
+# comment, sections are "[group <name>]" and "[device <id>]"
+function load_devices_conf() {
+  declare -gA EXTRA_GROUP_ENABLED=() EXTRA_GROUP_START=() EXTRA_GROUP_CRITICAL=()
+  declare -gA EXTRA_DEVICE_GROUP=() EXTRA_DEVICE_NAME=() EXTRA_DEVICE_MODEL=() EXTRA_DEVICE_SOURCE=() \
+    EXTRA_DEVICE_ENABLED=() EXTRA_DEVICE_START=() EXTRA_DEVICE_CRITICAL=() EXTRA_DEVICE_PUBLISHED_CRITICAL=() \
+    EXTRA_DEVICE_STATUS=()
+  declare -ga EXTRA_DEVICE_IDS=()
+  [ -r "$DEVICES_CONF" ] || return 1
+  local LINE KIND SECTION KEY VALUE
+  while IFS= read -r LINE || [ -n "$LINE" ]; do
+    LINE="${LINE%%#*}"
+    LINE=$(trimmed "$LINE")
+    [ -n "$LINE" ] || continue
+    if [[ "$LINE" =~ ^\[(group|device)[[:space:]]+([^]]+)\]$ ]]; then
+      KIND=${BASH_REMATCH[1]}; SECTION=$(trimmed "${BASH_REMATCH[2]}")
+      [ "$KIND" == device ] && EXTRA_DEVICE_IDS+=("$SECTION")
+      continue
+    fi
+    [[ "$LINE" == *=* ]] || continue
+    KEY=$(trimmed "${LINE%%=*}")
+    VALUE=$(trimmed "${LINE#*=}")
+    case "$KIND:$KEY" in
+      group:enabled) EXTRA_GROUP_ENABLED[$SECTION]=$VALUE ;;
+      group:start) EXTRA_GROUP_START[$SECTION]=$VALUE ;;
+      group:critical) EXTRA_GROUP_CRITICAL[$SECTION]=$VALUE ;;
+      device:group) EXTRA_DEVICE_GROUP[$SECTION]=$VALUE ;;
+      device:name) EXTRA_DEVICE_NAME[$SECTION]=$VALUE ;;
+      device:model) EXTRA_DEVICE_MODEL[$SECTION]=$VALUE ;;
+      device:source) EXTRA_DEVICE_SOURCE[$SECTION]=$VALUE ;;
+      device:enabled) EXTRA_DEVICE_ENABLED[$SECTION]=$VALUE ;;
+      device:start) EXTRA_DEVICE_START[$SECTION]=$VALUE ;;
+      device:critical) EXTRA_DEVICE_CRITICAL[$SECTION]=$VALUE ;;
+      device:published_critical) EXTRA_DEVICE_PUBLISHED_CRITICAL[$SECTION]=$VALUE ;;
+      device:status) EXTRA_DEVICE_STATUS[$SECTION]=$VALUE ;;
+    esac
+  done < "$DEVICES_CONF"
+  DEVICES_CONF_LOADED_MTIME=$(stat -c %Y "$DEVICES_CONF" 2>/dev/null)
+}
+
+# A device's effective settings, after its group : prints "enabled|start|critical"
+function extra_device_settings() {
+  local -r ID="$1"
+  local -r GROUP="${EXTRA_DEVICE_GROUP[$ID]}"
+  local ENABLED="${EXTRA_DEVICE_ENABLED[$ID]:-group}"
+  [ "$ENABLED" == group ] && ENABLED="${EXTRA_GROUP_ENABLED[$GROUP]:-no}"
+  [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ] || ENABLED=no
+  echo "$ENABLED|${EXTRA_DEVICE_START[$ID]:-${EXTRA_GROUP_START[$GROUP]:-}}|${EXTRA_DEVICE_CRITICAL[$ID]:-${EXTRA_GROUP_CRITICAL[$GROUP]:-}}"
+}
+
+# The group's CRITICAL : the lowest its members publish, a member publishing none counting as the
+# group default. Prints "critical start where-it-came-from"
+function extra_device_group_proposed_limits() {
+  local -r GROUP="$1"
+  local DEFAULT_CRITICAL SPAN
+  read -r DEFAULT_CRITICAL SPAN <<< "$(extra_device_group_defaults "$GROUP")"
+  local ID PUBLISHED LOWEST="" ORIGIN=""
+  for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+    [ "${EXTRA_DEVICE_GROUP[$ID]}" == "$GROUP" ] || continue
+    [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ] || continue
+    PUBLISHED="${EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]:-}"
+    if [ -n "$PUBLISHED" ]; then
+      if [ -z "$LOWEST" ] || (( PUBLISHED < LOWEST )); then LOWEST=$PUBLISHED; ORIGIN="published by ${EXTRA_DEVICE_NAME[$ID]}"; fi
+    else
+      if [ -z "$LOWEST" ] || (( DEFAULT_CRITICAL < LOWEST )); then LOWEST=$DEFAULT_CRITICAL; ORIGIN="default, ${EXTRA_DEVICE_NAME[$ID]} publishes none"; fi
+    fi
+  done
+  [ -n "$LOWEST" ] || { LOWEST=$DEFAULT_CRITICAL; ORIGIN="default"; }
+  echo "$LOWEST $((LOWEST - SPAN)) $ORIGIN"
+}
+
+# Writes DEVICES_CONF from the EXTRA_* maps, with the comments that make it editable by hand
+function write_devices_conf() {
+  local -r TEMPORARY="$DEVICES_CONF.new"
+  mkdir -p "$(dirname "$DEVICES_CONF")" || return 1
+  {
+    cat <<'HEADER'
+# ==================================================================================================
+#  Extra devices for the Dell iDRAC fan controller
+# ==================================================================================================
+#
+#  Used only when the container runs with EXTRA_DEVICES=true.
+#
+#  How a device moves the fans : its two points are laid on the CPU fan curve,
+#
+#      start     ->  CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION  (where the curve starts)
+#      critical  ->  CPU_TEMPERATURE_THRESHOLD                              (Dell's default profile)
+#
+#  and the hottest of the CPUs and the enabled devices runs the curve. A device at or above its
+#  critical temperature hands the fans to Dell, exactly like a CPU over its threshold.
+#
+#  Editing :
+#      enabled   = yes | no             (a device can also say "group" : follow its group)
+#      start     = °C                   (a device left blank follows its group)
+#      critical  = °C                   (a device left blank follows its group)
+#
+#  Re-scan for new or removed devices :   docker exec -it <container> fan-setup --rescan
+#  New devices are added disabled. Removed devices are kept, marked "status = missing".
+#  The container picks up changes to this file on its next check, no restart needed.
+#
+HEADER
+    local GROUP ID CRITICAL START ORIGIN
+    for GROUP in $EXTRA_DEVICE_GROUPS; do
+      read -r CRITICAL START ORIGIN <<< "$(extra_device_group_proposed_limits "$GROUP")"
+      echo ""
+      echo "# --------------------------------------------------------------------------------------------------"
+      echo "#  $(extra_device_group_title "$GROUP")"
+      echo "#  Proposed : start $START °C, critical $CRITICAL °C ($ORIGIN)"
+      echo "# --------------------------------------------------------------------------------------------------"
+      echo "[group $GROUP]"
+      echo "enabled   = ${EXTRA_GROUP_ENABLED[$GROUP]:-no}"
+      echo "start     = ${EXTRA_GROUP_START[$GROUP]:-$START}"
+      echo "critical  = ${EXTRA_GROUP_CRITICAL[$GROUP]:-$CRITICAL}"
+      for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+        [ "${EXTRA_DEVICE_GROUP[$ID]}" == "$GROUP" ] || continue
+        echo ""
+        echo "[device $ID]"
+        echo "name                = ${EXTRA_DEVICE_NAME[$ID]}"
+        echo "model               = ${EXTRA_DEVICE_MODEL[$ID]}"
+        echo "group               = $GROUP"
+        echo "source              = ${EXTRA_DEVICE_SOURCE[$ID]}"
+        echo "enabled             = ${EXTRA_DEVICE_ENABLED[$ID]:-group}"
+        echo "start               = ${EXTRA_DEVICE_START[$ID]:-}"
+        echo "critical            = ${EXTRA_DEVICE_CRITICAL[$ID]:-}"
+        echo "published_critical  = ${EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]:-}   # what the device itself reports, if anything"
+        echo "status              = ${EXTRA_DEVICE_STATUS[$ID]:-present}"
+      done
+    done
+  } > "$TEMPORARY" && mv "$TEMPORARY" "$DEVICES_CONF"
+}
+
+# Discovery merged into DEVICES_CONF : new devices added (disabled through their group's default),
+# devices no longer found marked missing, everything the user set kept. Prints what changed
+function rescan_extra_devices() {
+  load_devices_conf || true
+  local -A FOUND=()
+  local ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE
+  while IFS='|' read -r ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE; do
+    [ -n "$ID" ] || continue
+    FOUND[$ID]=1
+    if [ -z "${EXTRA_DEVICE_GROUP[$ID]:-}" ]; then
+      EXTRA_DEVICE_IDS+=("$ID")
+      EXTRA_DEVICE_GROUP[$ID]=$GROUP
+      echo "added   $ID ($NAME, $GROUP)"
+    elif [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" != present ]; then
+      echo "back    $ID ($NAME)"
+    fi
+    EXTRA_DEVICE_NAME[$ID]=$NAME; EXTRA_DEVICE_MODEL[$ID]=$MODEL; EXTRA_DEVICE_SOURCE[$ID]=$SOURCE
+    EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]=$CRITICAL; EXTRA_DEVICE_STATUS[$ID]=present
+  done <<< "$(discover_extra_devices)"
+  for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+    if [ -z "${FOUND[$ID]:-}" ] && [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ]; then
+      EXTRA_DEVICE_STATUS[$ID]=missing
+      echo "missing $ID (${EXTRA_DEVICE_NAME[$ID]})"
+    fi
+  done
+  write_devices_conf
+}
+
+# --- the monitoring loop --------------------------------------------------------------------------
+
+# The current temperature of one device : a number, "idle" for a spun-down drive, or nothing
+function read_extra_device_temperature() {
+  local -r ID="$1"
+  local -r SERIAL="${ID#serial:}"
+  local CONTROLLER HWMON NAME DISK_ID TEMPERATURE
+  case "${EXTRA_DEVICE_SOURCE[$ID]}" in
+    hwmon)
+      if [[ "$ID" == pci:* ]]; then
+        HWMON=$(hwmon_directory_of_device "$EXTRA_DEVICES_SYS_ROOT/bus/pci/devices/${ID#pci:}")
+      else
+        for CONTROLLER in "$EXTRA_DEVICES_SYS_ROOT"/class/nvme/nvme*; do
+          [ "$(read_trimmed "$CONTROLLER/serial")" == "$SERIAL" ] || continue
+          HWMON=$(hwmon_directory_of_device "$CONTROLLER/device")
+          [ -n "$HWMON" ] || HWMON=$(hwmon_directory_of_device "$CONTROLLER")
+          break
+        done
+      fi
+      [ -n "${HWMON:-}" ] && hwmon_hottest_temperature "$HWMON"
+      ;;
+    unraid)
+      local AGE
+      AGE=$(unraid_disks_age)
+      [ -n "$AGE" ] && (( AGE <= EXTRA_DEVICES_UNRAID_MAX_AGE )) || return 0
+      while IFS='|' read -r NAME DISK_ID TEMPERATURE; do
+        [[ -n "$DISK_ID" && "$DISK_ID" == *"$SERIAL"* ]] || continue
+        if [ "$TEMPERATURE" == "*" ]; then echo idle; elif [[ "$TEMPERATURE" =~ ^[0-9]+$ ]]; then echo "$TEMPERATURE"; fi
+        return 0
+      done <<< "$(unraid_disks)"
+      ;;
+  esac
+}
+
+EXTRA_DEVICES_HELD_TEMPERATURE=""
+EXTRA_DEVICES_LOWER_SINCE=""
+EXTRA_DEVICES_MISSING_BOOST=0
+EXTRA_DEVICES_DRIVING=""
+EXTRA_DEVICES_PREVIOUS_DRIVING=""
+EXTRA_DEVICES_PREVIOUS_MISSING=""
+
+# Called once per monitoring cycle : reloads DEVICES_CONF when it changed, then reads every enabled
+# device. Leaves EXTRA_DEVICES_CRITICAL (label/temperature pairs), EXTRA_DEVICES_MISSING (names) and
+# EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE (with the name in EXTRA_DEVICES_HOTTEST_NAME)
+function refresh_extra_devices() {
+  EXTRA_DEVICES_CRITICAL=()
+  EXTRA_DEVICES_MISSING=()
+  EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE=""
+  EXTRA_DEVICES_HOTTEST_NAME=""
+  is_extra_devices_enabled || return 0
+  if [ "$(stat -c %Y "$DEVICES_CONF" 2>/dev/null)" != "${DEVICES_CONF_LOADED_MTIME:-}" ]; then
+    load_devices_conf || return 0
+  fi
+  local ID ENABLED START CRITICAL TEMPERATURE PLACED
+  local -r CPU_START="$CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" CPU_CRITICAL="$CPU_TEMPERATURE_THRESHOLD"
+  for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+    IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
+    [ "$ENABLED" == yes ] || continue
+    if ! [[ "$START" =~ ^[0-9]+$ && "$CRITICAL" =~ ^[0-9]+$ ]] || (( START >= CRITICAL )); then continue; fi
+    TEMPERATURE=$(read_extra_device_temperature "$ID")
+    if [ -z "$TEMPERATURE" ]; then
+      EXTRA_DEVICES_MISSING+=("${EXTRA_DEVICE_NAME[$ID]}")
+      continue
+    fi
+    [ "$TEMPERATURE" == idle ] && continue
+    if (( TEMPERATURE >= CRITICAL )); then
+      EXTRA_DEVICES_CRITICAL+=("${EXTRA_DEVICE_NAME[$ID]}" "$TEMPERATURE")
+      continue
+    fi
+    (( TEMPERATURE > START )) || continue
+    PLACED=$(( CPU_START + (CPU_CRITICAL - CPU_START) * (TEMPERATURE - START) / (CRITICAL - START) ))
+    if [ -z "$EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE" ] || (( PLACED > EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE )); then
+      EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE=$PLACED
+      EXTRA_DEVICES_HOTTEST_NAME="${EXTRA_DEVICE_NAME[$ID]} ${TEMPERATURE}°C"
+    fi
+  done
+}
+
+# Like is_any_CPU_overheating(), appending to the same OVERHEATING_CPUS_AND_TEMPERATURES pairs so the
+# Comment column names the device the way it names a CPU
+function is_any_extra_device_overheating() {
+  (( ${#EXTRA_DEVICES_CRITICAL[@]} > 0 )) || return 1
+  OVERHEATING_CPUS_AND_TEMPERATURES+=("${EXTRA_DEVICES_CRITICAL[@]}")
+}
+
+# The temperature the curve follows : the hottest CPU, unless an enabled device placed on the CPU scale
+# is hotter. The device part goes through the hysteresis ; the CPUs never do
+# Usage : compute_temperature_for_the_fan_curve $HOTTEST_CPU_TEMPERATURE
+function compute_temperature_for_the_fan_curve() {
+  # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
+  TEMPERATURE_FOR_THE_FAN_CURVE="$1"
+  EXTRA_DEVICES_DRIVING=""
+  is_extra_devices_enabled || return 0
+  local -r LIVE="${EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE:-0}" NOW="$(extra_devices_now)"
+  if [ -z "$EXTRA_DEVICES_HELD_TEMPERATURE" ] || (( LIVE >= EXTRA_DEVICES_HELD_TEMPERATURE )); then
+    EXTRA_DEVICES_HELD_TEMPERATURE=$LIVE
+    EXTRA_DEVICES_LOWER_SINCE=""
+    [ -n "$EXTRA_DEVICES_HOTTEST_NAME" ] && EXTRA_DEVICES_HELD_NAME=$EXTRA_DEVICES_HOTTEST_NAME
+  elif [ -z "$EXTRA_DEVICES_LOWER_SINCE" ]; then
+    EXTRA_DEVICES_LOWER_SINCE=$NOW
+  elif (( NOW - EXTRA_DEVICES_LOWER_SINCE >= EXTRA_DEVICES_STEP_DOWN_DELAY )); then
+    EXTRA_DEVICES_HELD_TEMPERATURE=$(( EXTRA_DEVICES_HELD_TEMPERATURE - EXTRA_DEVICES_STEP_DOWN_DEGREES ))
+    (( EXTRA_DEVICES_HELD_TEMPERATURE < LIVE )) && EXTRA_DEVICES_HELD_TEMPERATURE=$LIVE
+    EXTRA_DEVICES_LOWER_SINCE=$NOW
+  fi
+  if [[ "$1" =~ ^[0-9]+$ ]] && (( EXTRA_DEVICES_HELD_TEMPERATURE > $1 )); then
+    # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
+    TEMPERATURE_FOR_THE_FAN_CURVE=$EXTRA_DEVICES_HELD_TEMPERATURE
+    EXTRA_DEVICES_DRIVING="${EXTRA_DEVICES_HELD_NAME:-}"
+  fi
+}
+
+# The fan speed with the missing-device escalation added : +EXTRA_DEVICES_MISSING_DEVICE_STEP per check
+# while any enabled device can't be read, up to 100%, back to nothing as soon as all of them read again
+# Usage : compute_fan_speed_with_missing_device_escalation $DECIMAL_FAN_SPEED
+function compute_fan_speed_with_missing_device_escalation() {
+  FAN_SPEED_WITH_ESCALATION="$1"
+  if ! is_extra_devices_enabled || (( ${#EXTRA_DEVICES_MISSING[@]} == 0 )); then
+    EXTRA_DEVICES_MISSING_BOOST=0
+    return 0
+  fi
+  EXTRA_DEVICES_MISSING_BOOST=$(( EXTRA_DEVICES_MISSING_BOOST + EXTRA_DEVICES_MISSING_DEVICE_STEP ))
+  FAN_SPEED_WITH_ESCALATION=$(( $1 + EXTRA_DEVICES_MISSING_BOOST ))
+  (( FAN_SPEED_WITH_ESCALATION > 100 )) && FAN_SPEED_WITH_ESCALATION=100
+  return 0
+}
+
+# The Comment column entry for this cycle's extra device changes, in the controller's own wording, left
+# in EXTRA_DEVICES_COMMENT (empty when nothing changed). A global, not an echo : it remembers what it
+# last reported, which a $(...) caller would lose
+function compute_extra_devices_comment() {
+  EXTRA_DEVICES_COMMENT=""
+  is_extra_devices_enabled || return 0
+  local MISSING="" NAME
+  for NAME in "${EXTRA_DEVICES_MISSING[@]}"; do MISSING+="${MISSING:+, }$NAME"; done
+  local COMMENT=""
+  if [ "$MISSING" != "$EXTRA_DEVICES_PREVIOUS_MISSING" ]; then
+    if [ -n "$MISSING" ]; then
+      COMMENT="$MISSING temperature could not be read, fan speed raised by ${EXTRA_DEVICES_MISSING_DEVICE_STEP}% per check until it can."
+    else
+      COMMENT="All device temperatures can be read again."
+    fi
+  elif [ "$EXTRA_DEVICES_DRIVING" != "$EXTRA_DEVICES_PREVIOUS_DRIVING" ]; then
+    if [ -n "$EXTRA_DEVICES_DRIVING" ]; then
+      COMMENT="$EXTRA_DEVICES_DRIVING is the hottest relative to its limits, it drives the fan curve."
+    else
+      COMMENT="The CPUs drive the fan curve again."
+    fi
+  fi
+  EXTRA_DEVICES_PREVIOUS_MISSING=$MISSING
+  EXTRA_DEVICES_PREVIOUS_DRIVING=$EXTRA_DEVICES_DRIVING
+  # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
+  EXTRA_DEVICES_COMMENT=$COMMENT
+}
+
+# The startup lines : first start writes DEVICES_CONF, every start says what is enabled
+function start_extra_devices() {
+  if ! is_extra_devices_enabled; then
+    echo "Extra devices: Disabled"
+    return 0
+  fi
+  # What /sys and Unraid describe is the machine this container runs on : only worth anything when that
+  # is the server being cooled, which the controller already knows how to prove (issue #465)
+  if $NETWORK_MODE && ! is_this_container_running_on_the_controlled_server; then
+    EXTRA_DEVICES=false
+    echo "Extra devices: Disabled, this container could not be shown to run on the server it cools ($SAME_MACHINE_VERDICT_REASON)"
+    return 0
+  fi
+  if [ ! -r "$DEVICES_CONF" ]; then
+    echo "Extra devices: first start, discovering devices into $DEVICES_CONF"
+    rescan_extra_devices | sed 's/^/  /'
+  fi
+  if ! load_devices_conf; then
+    echo "Extra devices: Enabled, but $DEVICES_CONF could not be read or written ; only the CPUs drive the fans"
+    return 0
+  fi
+  local ID ENABLED START CRITICAL COUNT=0
+  echo "Extra devices: Enabled ($DEVICES_CONF)"
+  for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+    IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
+    [ "$ENABLED" == yes ] || continue
+    echo "  ${EXTRA_DEVICE_NAME[$ID]} ($ID): start ${START}°C, critical ${CRITICAL}°C"
+    COUNT=$((COUNT + 1))
+  done
+  (( COUNT > 0 )) || echo "  none enabled yet : run \"fan-setup\" in the container, or edit $DEVICES_CONF"
+  if ! $LINE_INTERPOLATION_ENABLED; then
+    echo "  Note: HIGH_FAN_SPEED is not set, so devices can only hand the fans to Dell at their critical temperature"
+  fi
+}

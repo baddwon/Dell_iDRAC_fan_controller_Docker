@@ -1594,7 +1594,7 @@ function test_the_dependency_graph_claude_md_states_is_the_one_the_scripts_sourc
   # prose, because a parser tight enough to read that sentence would break on any
   # rewording of it. A change to what a script sources therefore fails here and has
   # to be made in both places, which is the point
-  local -r EXPECTED_GRAPH="Dell_iDRAC_fan_controller.sh: constants.sh functions.sh
+  local -r EXPECTED_GRAPH="Dell_iDRAC_fan_controller.sh: constants.sh extra_devices.sh functions.sh
 healthcheck.sh: functions.sh
 supervisor.sh: constants.sh functions.sh"
 

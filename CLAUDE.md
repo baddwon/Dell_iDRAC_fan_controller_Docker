@@ -26,11 +26,14 @@ either way : the other sensors, and every fan control command.
 | `Dell_iDRAC_fan_controller.sh` | Configuration validation, then the monitoring loop |
 | `functions.sh` | Every shared function (94, flat namespace, no modules). `supervisor.sh` keeps two of its own |
 | `constants.sh` | The fixed values everything else is measured against : bounds, thresholds, intervals, column widths, Redfish URIs. The raw IPMI commands are in `functions.sh` |
+| `extra_devices.sh` | Extra devices (drives, NVMe, GPUs) : discovery, `devices.conf`, and the hooks that place them on the CPU fan curve. Off unless `EXTRA_DEVICES=true`. Kept out of `functions.sh` so a fork carrying it merges upstream cleanly |
+| `fan-setup.sh` | The command (`fan-setup` in the image) a user runs inside the container (`docker exec -it`) to discover devices and answer y/n per group |
 | `healthcheck.sh` | `HEALTHCHECK` for the image |
 | `tests/` | The suite. See `tests/README.md`, which is thorough — read it before touching a test |
 
 `Dell_iDRAC_fan_controller.sh` and `supervisor.sh` each `source functions.sh` and
-`constants.sh` ; `healthcheck.sh` sources `functions.sh` alone. That is the entire
+`constants.sh` ; `Dell_iDRAC_fan_controller.sh` also sources `extra_devices.sh`, and `fan-setup.sh`
+sources `extra_devices.sh` alone ; `healthcheck.sh` sources `functions.sh` alone. That is the entire
 dependency graph.
 
 ## Commands
@@ -41,7 +44,7 @@ dependency graph.
 ./tests/run_tests.sh --list          # list them without running
 
 shellcheck -x Dell_iDRAC_fan_controller.sh functions.sh constants.sh \
-              healthcheck.sh supervisor.sh .github/*.sh \
+              healthcheck.sh supervisor.sh extra_devices.sh fan-setup.sh .github/*.sh \
               .claude/hooks/session-start.sh   # what CI lints
 
 shellcheck -x -e SC2155,SC2034,SC2016,SC1091,SC1090 \

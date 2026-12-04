@@ -9,6 +9,7 @@
 
 source functions.sh
 source constants.sh
+source extra_devices.sh
 
 # Dell's "third-party PCIe card default cooling response" is an OEM command that not every server
 # takes, and the monitoring loop below finds out by sending it and reading the answer rather than by
@@ -298,6 +299,7 @@ else
 fi
 echo "CPU temperature threshold: ${CPU_TEMPERATURE_THRESHOLD}°C${CPU_TEMPERATURE_THRESHOLD_SOURCE}"
 echo "CPU temperature source: $CPU_TEMPERATURE_SOURCE_DESCRIPTION"
+start_extra_devices
 # The unit is only appended when the value doesn't already carry one, "90s" and "5m" being accepted
 # forms that would otherwise be logged as "90ss" and "5ms"
 if [[ "$CHECK_INTERVAL" =~ ^[0-9]+$ ]]; then
@@ -647,7 +649,9 @@ while true; do
   # Initialize a variable to store the comments displayed when the fan control profile changed
   COMMENT=" -"
   # Check if any of the detected CPUs is overheating then apply Dell default dynamic fan control profile if true
-  if is_any_CPU_overheating; then
+  # Extra devices (extra_devices.sh) : read once per cycle, nothing at all when EXTRA_DEVICES is false
+  refresh_extra_devices
+  if is_any_CPU_overheating || is_any_extra_device_overheating; then
     apply_Dell_default_fan_control_profile
 
     if ! $IS_DELL_DEFAULT_FAN_CONTROL_PROFILE_APPLIED || $IS_FIRST_MONITORING_CYCLE; then
@@ -670,12 +674,25 @@ while true; do
     APPLIED_PROFILE_CLAUSE="user's fan control profile applied"
     if $LINE_INTERPOLATION_ENABLED; then
       HOTTEST_CPU_TEMPERATURE=$(hottest_detected_CPU_temperature)
-      DECIMAL_FAN_SPEED_TO_APPLY=$(compute_interpolated_fan_speed "$HOTTEST_CPU_TEMPERATURE")
+      # The hottest CPU, or an extra device placed on the CPU scale when one is hotter
+      compute_temperature_for_the_fan_curve "$HOTTEST_CPU_TEMPERATURE"
+      DECIMAL_FAN_SPEED_TO_APPLY=$(compute_interpolated_fan_speed "$TEMPERATURE_FOR_THE_FAN_CURVE")
+      compute_fan_speed_with_missing_device_escalation "$DECIMAL_FAN_SPEED_TO_APPLY"
+      DECIMAL_FAN_SPEED_TO_APPLY=$FAN_SPEED_WITH_ESCALATION
       HEXADECIMAL_FAN_SPEED_TO_APPLY=$(convert_decimal_value_to_hexadecimal "$DECIMAL_FAN_SPEED_TO_APPLY")
       apply_user_fan_control_profile "$DECIMAL_FAN_SPEED_TO_APPLY" "$HEXADECIMAL_FAN_SPEED_TO_APPLY" "User interpolated fan profile"
       APPLIED_PROFILE_CLAUSE="interpolated fan control profile applied (${DECIMAL_FAN_SPEED_TO_APPLY}%)"
     else
-      apply_user_fan_control_profile
+      compute_fan_speed_with_missing_device_escalation "$DECIMAL_FAN_SPEED"
+      if (( EXTRA_DEVICES_MISSING_BOOST > 0 )); then
+        apply_user_fan_control_profile "$FAN_SPEED_WITH_ESCALATION" "$(convert_decimal_value_to_hexadecimal "$FAN_SPEED_WITH_ESCALATION")"
+      else
+        apply_user_fan_control_profile
+      fi
+    fi
+    compute_extra_devices_comment
+    if [ -n "$EXTRA_DEVICES_COMMENT" ] && [ "$COMMENT" == " -" ]; then
+      COMMENT="$EXTRA_DEVICES_COMMENT"
     fi
 
     # Check if user fan control profile is applied then apply it if not
