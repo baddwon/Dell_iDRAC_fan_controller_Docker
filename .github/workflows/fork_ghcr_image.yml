@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: 2020-2026 Tigerblue77 and the Dell iDRAC fan controller Docker image contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Builds this fork's image and publishes it to the fork owner's GitHub Container Registry, as
+# ghcr.io/<owner>/dell_idrac_fan_controller:extra-devices. Upstream's own release workflow
+# publishes to Docker Hub with secrets a fork does not have, so a fork uses this one instead.
+# It runs only outside the upstream repository.
+
+name: Fork image (ghcr.io)
+
+on:
+  push:
+    branches: [extra-devices]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and push to ghcr.io
+    if: github.repository_owner != 'tigerblue77'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "value=ghcr.io/${OWNER,,}/dell_idrac_fan_controller" >> "$GITHUB_OUTPUT"
+
+      # The licence is spelled out, as upstream's publishing workflows do : metadata-action would
+      # otherwise fill in GitHub's guess ("AGPL-3.0") rather than the project's terms
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ${{ steps.image.outputs.value }}
+          tags: |
+            type=raw,value=extra-devices
+          labels: |
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          annotations: |
+            org.opencontainers.image.licenses=AGPL-3.0-only
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}

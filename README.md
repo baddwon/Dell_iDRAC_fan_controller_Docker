@@ -13,6 +13,7 @@ If it has made your server(s) quieter, you can [thank me by sponsoring me](https
   <li><a href="#download-docker-image">Download Docker image</a></li>
   <li><a href="#usage">Usage</a></li>
   <li><a href="#parameters">Parameters</a></li>
+  <li><a href="#extra-devices-drives-nvme-gpus">Extra devices (drives, NVMe, GPUs)</a></li>
   <li><a href="#stopping-the-container">Stopping the container</a></li>
   <li><a href="#troubleshooting">Troubleshooting</a></li>
   <li><a href="#contributors">Contributors</a></li>
@@ -318,9 +319,80 @@ Every parameter has a default value except `IDRAC_USERNAME` and `IDRAC_PASSWORD`
   - The whole thing runs only in network mode : in local mode the container reaches the BMC through `/dev/ipmi0` and is given no iDRAC address or credentials, so there is nothing to address an HTTPS request to. The iDRAC's certificate is not verified, because iDRACs ship self-signed ones and the request carries the same credentials to the same host as the IPMI session already does.
   - **This half has never run against a real iDRAC.** It was built from attribute dumps posted on [#360](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/issues/360) by owners of seven machines, and its test suite runs against a mock built from them — a good mock, and not a server. Nothing it does can pin your fans or change a fan speed : it writes one attribute, on the slots reporting a third-party card, and puts Dell's own value back when the container stops. If it misbehaves on your hardware, the log names the exact path to set it by hand, and reporting it on that issue is welcome.
 - `KEEP_THIRD_PARTY_PCIE_CARD_COOLING_RESPONSE_STATE_ON_EXIT` parameter is a boolean that decides what becomes of the third-party PCIe card cooling response when the container stops : `true` leaves it as the container set it, `false` restores Dell's own. **Default** value is false.
+- `EXTRA_DEVICES` parameter is a boolean that turns on watching other devices (hard drives, NVMe drives, GPUs and other PCIe cards) alongside the CPUs. See [Extra devices](#extra-devices-drives-nvme-gpus). **Default** value is false, and with it the container behaves exactly as it does without this feature.
 - `MONITORING_ONLY_MODE` parameter is a boolean that allows to run the container in a read-only, monitoring-only mode: temperatures are still read and logged at each `CHECK_INTERVAL`, but no fan control profile (neither the user-defined one nor Dell's default) and no third-party PCIe card cooling response change is ever sent to the server. Useful to observe temperatures and validate your `FAN_SPEED`/`CPU_TEMPERATURE_THRESHOLD` values before letting the container actually take control of the fans. **Default** value is false.
 
-The three boolean parameters above accept **only the lowercase literals `true` and `false`**, and the container refuses to start on anything else — `True`, `TRUE`, `1`, `on` and `yes` included. This is not pickiness: these parameters are dispatched by running their value, so those spellings used to be taken as `false` without a word. `MONITORING_ONLY_MODE=True` would take control of the fans on a server you had explicitly asked the container to leave alone, while logging "Monitoring only mode: Disabled".
+The boolean parameters above accept **only the lowercase literals `true` and `false`**, and the container refuses to start on anything else — `True`, `TRUE`, `1`, `on` and `yes` included. This is not pickiness: these parameters are dispatched by running their value, so those spellings used to be taken as `false` without a word. `MONITORING_ONLY_MODE=True` would take control of the fans on a server you had explicitly asked the container to leave alone, while logging "Monitoring only mode: Disabled".
+
+<p align="right">(<a href="#top">back to top</a>)</p>
+
+<!-- EXTRA DEVICES -->
+## Extra devices (drives, NVMe, GPUs)
+
+Off by default. With `EXTRA_DEVICES=true` the container also reads the temperature of other devices and lets the hottest one, measured against its own limits, drive the same fan curve the CPUs drive. There is still **one fan curve**: each device has a **start** and a **critical** temperature, the same two points as `CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION` and `CPU_TEMPERATURE_THRESHOLD`, and a device halfway between its own two points moves the fans exactly as a CPU halfway between the CPU points would. The CPU always has the last word: whichever is hotter on that scale wins.
+
+- A device above its **critical** temperature hands the fans back to Dell's default profile, exactly like an overheating CPU, and shows in the Comment column.
+- Fans come down slowly: a rise is applied at once, a fall waits 5 minutes and then drops 3°C at a time.
+- An enabled device that disappears (a pulled or failed drive) raises the fan speed by 10% every check until it comes back or the fans reach 100%.
+- Without `HIGH_FAN_SPEED` there is no curve, so devices can only trigger the critical fallback.
+
+### What it can see
+
+| Device | Where the temperature comes from | Needs |
+| --- | --- | --- |
+| NVMe drives | `/sys` (hwmon) | nothing extra |
+| GPUs and other PCIe cards with a sensor | `/sys` (hwmon) | nothing extra |
+| Hard drives and SAS drives | Unraid's own disk readings | Unraid, and the path below |
+
+Docker hides SATA and SAS drive temperatures from containers, so hard drives are only read on **Unraid**, from the file Unraid already keeps up to date. Map it read-only:
+
+```
+-v /var/local/emhttp:/unraid/emhttp:ro
+```
+
+A spun-down drive is treated as idle. A reading older than 5 minutes is treated as missing.
+
+In network mode, extra devices are only used when the container can prove it is running on the server it controls (the same serial number check `CPU_TEMPERATURE_SOURCE` uses). Otherwise they are switched off and the startup log says why.
+
+### First boot
+
+1. Map a folder to `/config` (for example `-v /mnt/user/appdata/dell_idrac_fan_controller:/config`) and set `EXTRA_DEVICES=true`.
+2. Start the container. It finds your devices and writes `/config/devices.conf`, with every group **disabled**. Nothing changes yet.
+3. Run the setup and answer y/n for each group:
+
+   ```
+   docker exec -it <container> fan-setup
+   ```
+
+   Answering n offers to open the file in `nano`, so you can set limits or enable single devices instead.
+
+The container reloads `devices.conf` by itself when it changes. No restart is needed.
+
+### devices.conf
+
+Devices are grouped: `hdd`, `nvme`, `gpu` and `other`. A group's limits default to the lowest limit any of its members publishes (for example a SAS drive's "Drive Trip Temperature"), and a device can override its group. The file is commented throughout.
+
+```
+[group hdd]
+enabled   = yes
+start     = 35
+critical  = 55
+
+[device ST12000NM001G_ZL2XXXXX]
+name                = disk1
+enabled             = group      # yes, no, or group (follow the group)
+start               =            # empty : the group's
+critical            =
+status              = present    # missing : the drive was not found on the last scan
+```
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `docker exec -it <container> fan-setup` | Interactive setup: y/n per group |
+| `docker exec <container> fan-setup --list` | Show every device found, with its temperature and limits |
+| `docker exec <container> fan-setup --rescan` | Add new devices to `devices.conf`. Missing ones are marked, never deleted, and your edits are kept |
 
 <p align="right">(<a href="#top">back to top</a>)</p>
 
