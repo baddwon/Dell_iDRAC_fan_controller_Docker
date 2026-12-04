@@ -74,7 +74,8 @@ if $NEEDS_EDITING; then
   read -r -p "Open $DEVICES_CONF to adjust limits or single devices? [y/n] " ANSWER
   if [[ "$ANSWER" =~ ^(y|Y|yes)$ ]]; then
     if command -v "${EDITOR:-nano}" > /dev/null; then
-      "${EDITOR:-nano}" "$DEVICES_CONF"
+      # The image sets no locale, and nano shows "°" as blanks without a UTF-8 one
+      LC_ALL=C.UTF-8 "${EDITOR:-nano}" "$DEVICES_CONF"
     else
       echo "No editor in this container : edit $DEVICES_CONF from the host (it is in your mapped config folder)"
     fi
