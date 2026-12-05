@@ -140,6 +140,56 @@ Dates are when the decision was made (America/Chicago).
   - Rewriting in Go or Python: it would throw away about 700 tests and years of hardware quirks, and end any chance of going upstream.
 - **Revisit** only if upstream declines this work and the fork becomes its own project. Go would be the pick then.
 
+### 2026-12-05: map the server before writing zones
+
+- **Problem:** the groups are by type (HDD, NVMe, GPU), but which fans cool a part depends on where it sits. A profile written without a physical map is a guess.
+- **Chosen:**
+  - A read-only inventory script (`map-server.sh`, kept outside the image for now): model, iDRAC fans and sensors, PCIe slots and cards, NVMe with their PCI parent, drives with controller and bay, Unraid names. Serials are shortened.
+  - Bay numbers come from the SAS HBA (`/sys/class/sas_device/*/bay_identifier`), which works without a backplane enclosure (SES). The R730xd's HBA330 exposes none.
+  - The manual commands came first, then the script was checked against them.
+- **The R730xd, as mapped** (facing the front, fan 1 on the left):
+
+  | Fan | Cools |
+  | --- | --- |
+  | 1 | rear flex bay and the NVMe carrier above it (riser 3, slot 6) |
+  | 2 | flex bay and CPU 1 |
+  | 3 | CPU 1 and the Arc (riser 2, slot 4), half under the shroud |
+  | 4 | the Arc and CPU 2, half under the shroud |
+  | 5 | CPU 2 |
+  | 6 | the ConnectX-3 (riser 1, slot 3), which has no sensor |
+
+  Front bays run 0 to 3 across the top row, 4 to 7 in the middle and 8 to 11 at the bottom. Empty bays have fillers. 12 and 13 are the rear flex bay.
+- The shipped R730xd profile now carries this map: one `fan N` line per fan and a `bays` line in `[server]`, which shows when the profile loads. `PROFILE-GUIDE.md` and its AI prompt ask for the same lines.
+- **Proposed, not agreed yet:** fan zones, where a group or a device drives only its own fans. baddwon asked to test the idea first, which led to the fan test below.
+
+### 2026-12-05: fan test
+
+- **Problem:** finding which fans cool what meant stopping the controller and sending raw IPMI commands by hand, with nothing to put the fans back if you forgot.
+- **Rejected:**
+  - A separate test tool or script that takes the fans over. baddwon: the test should modify the running model, not replace it.
+  - A test with no end. It would be forgotten.
+- **Chosen:**
+  - A switch inside extra devices: the `[test]` section of `devices.conf`, read on every check like the rest of the file. `fan N = +X` (or `-X`) nudges what fan N gets from the curve and the bias, `fan N = X` holds it at X%.
+  - One command sets it: `fan-test on fan 4 +20 for 30`. `fan-test off` ends it, `fan-test` shows it. `fan-test` is `fan-setup` under another name, so the image gains a link and no new file.
+  - A time limit: 30 minutes by default, 240 at most. At the end the controller writes `enabled = no` back, so a restart doesn't bring the test back. A test switched on by hand with no end gets the default.
+  - Every log line during a test says "Test on, N min left: ...", and the status page shows a banner.
+  - Safety is unchanged: Dell's profile still takes over for a critical device or a hot CPU, and the test only rides on a user profile that was actually applied.
+- **Code:** the bias and the test share one per-fan step (`apply_per_fan_speeds`, which replaces `apply_fan_speed_bias` in tiger's loop). The fans are counted once at start for both, and the "Fans %" column now shows whenever the iDRAC reports 2 to 16 fans, not only with a bias.
+
+### 2026-12-05: fan map
+
+- **Problem:** one fan test at a time, watched by hand, is slow, and people writing a profile (or asking an AI to) need the whole picture: which fans cool which device.
+- **Rejected:**
+  - A separate script that stops the controller and drives the fans itself. baddwon: it belongs in the test feature that's already in this update, not beside it.
+  - Learning the map from normal running logs. The fans move together then, so it can't tell one fan from another.
+- **Chosen:** `fan-test map`, a series of fan tests run through the same `[test]` section, so the controller keeps the safety rules.
+  - Every fan held at 30%, then each fan alone at 60%, then neighbouring pairs, threes and fours. Only neighbours, since a fan's air reaches what is in front of it and beside it. Never every fan at once.
+  - 8 minutes per step, 4 minutes back at 30% between steps, 10 minutes to settle first. About 4 hours for 6 fans. All of it can be changed on the command line.
+  - Each step is compared with the rest just before it, not with the start, so a room warming through the day doesn't count as cooling.
+  - Every reading goes to a CSV in `/config/fan-map/`. The report lists each step's change per device and, for each device, the fewest fans giving at least 3/4 of its best cooling. Less than 1 °C from any set means "leave it to every fan".
+  - It stops at `CPU_TEMPERATURE_THRESHOLD` or a device's critical temperature, or on `fan-test off`, and always ends with the test switched off.
+- **Next:** the report's suggestions are what the fan zones design (still waiting on baddwon's OK) would read.
+
 ## What each change touched
 
 Upstream base: tiger's `85731a2`.
@@ -152,11 +202,12 @@ Upstream base: tiger's `85731a2`.
 | `83eaabd` | `FAN_SPEED_BIAS`, first version | `Dell_iDRAC_fan_controller.sh` (2 lines) |
 | `500bdf9` | Bias simplified to amount, side and split | none |
 | "Add server profiles, STATUS_PAGE and DECISIONS.md" | Server profiles, `PROFILE-GUIDE.md`, `STATUS_PAGE`, this file | `Dell_iDRAC_fan_controller.sh` (2 lines), `Dockerfile` (2 lines) |
+| "Add fan-test" | Fan test (`[test]` in `devices.conf`, `fan-test` command), `fan-test map`, the per-fan step shared with the bias, the server map in the R730xd profile | `Dell_iDRAC_fan_controller.sh` (the bias hook renamed, 2 lines), `Dockerfile` (the `fan-test` link, 1 line) |
 
 In total, tiger's two scripts carry a few dozen added lines, all of them hooks that do nothing with `EXTRA_DEVICES` off. Everything else is in our own files.
 
 ## Parked
 
-- **Per-group fans:** for example, the GPU group drives only fans 4 to 6. This is the real "fans in front of the hot part". It needs a design pass first.
+- **Fan zones (per-group fans):** a group or device drives only its own fans, for example the Arc only fans 3 and 4. Designed (see the map decision above) but waiting on fan tests to show it's worth it.
 - **NVIDIA and `drivetemp`:** see above.
 - **Offering this upstream:** open an issue on tiger's repo first to ask whether it's wanted.

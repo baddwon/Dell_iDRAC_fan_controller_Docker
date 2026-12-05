@@ -404,9 +404,41 @@ Every fan normally runs at the speed the curve picks. A fan speed bias lets the 
 - No fan is ever set below the curve. Dell's default profile and the missing-device boost are unchanged.
 - The table gains a "Fans %" column with the speed each fan was given. If the iDRAC refuses to set a fan on its own, the bias switches itself off and every fan follows the curve.
 
+### Fan test
+
+To see what one fan does for a hot part, change it for a while without stopping the controller. The test goes on top of the curve and the bias, and ends on its own:
+
+```
+docker exec <container> fan-test on fan 4 +20 for 30      # fan 4 gets 20 points more, for 30 minutes
+docker exec <container> fan-test on fan 3-4 70 for 15     # fans 3 and 4 held at 70%, for 15 minutes
+docker exec <container> fan-test on fan 1 -10 fan 6 +10   # several fans at once (30 minutes if "for" is left out)
+docker exec <container> fan-test                          # what is running, and how long is left
+docker exec <container> fan-test off                      # end it now
+```
+
+- `+X` adds X points to what the fan would get, `-X` takes X off, a plain number holds the fan at that speed. A test lasts 1 to 240 minutes.
+- It is kept in the `[test]` section of `devices.conf`, so the controller picks it up on its next check. When it ends, the controller switches it off there and goes back to normal, so a restart doesn't bring it back.
+- During a test, the log's Comment column reads "Test on, N min left: ..." on every check (except one where the controller has its own news), the "Fans %" column shows what each fan got, and the status page shows a banner. The check after it ends says "Test over, back to normal."
+- Safety doesn't change: a device at its critical temperature or a hot CPU hands the fans to Dell, test or not. Only with `EXTRA_DEVICES=true`, and only on a server whose iDRAC sets single fans (the same as the bias).
+
+#### Fan map
+
+`fan-test map` runs a whole series of tests on its own, to find which fans cool which device. It holds every fan at 30%, then raises each fan alone to 60%, then neighbouring pairs, threes and fours, for 8 minutes each with 4 minutes back at 30% in between. That's 18 steps and about 4 hours on a 6-fan server, so start it detached and leave it:
+
+```
+docker exec <container> fan-test map plan      # what it would do, and how long, without starting
+docker exec -d <container> fan-test map        # start it in the background
+docker exec <container> fan-test off           # stop it early
+```
+
+- Every 30 seconds it logs inlet, exhaust, the CPUs and every device in `devices.conf` to `/config/fan-map/fan-map-<date>.csv`.
+- At the end it writes `/config/fan-map/fan-map-<date>.txt`: how far each reading moved in each step against the rest just before it (so a room warming up doesn't count), and for each device the fewest fans that gave at least 3/4 of its best cooling. That's what goes in a profile, and what an AI assistant needs to write one (see [PROFILE-GUIDE.md](PROFILE-GUIDE.md)).
+- `base`, `boost`, `step`, `rest` and `settle` change the plan, e.g. `fan-test map step 15` for slow-changing spinning drives.
+- It works through the same `[test]` section, so the controller stays in charge of safety. It also stops on its own when a CPU reaches `CPU_TEMPERATURE_THRESHOLD` or a device reaches its critical temperature, and always ends with the fans back to normal.
+
 ### Status page
 
-For a view of the fans without reading logs, set `STATUS_PAGE` and the controller rewrites one HTML file every check: the fan profile and speed, each fan's speed with the bias, what is driving the fans, inlet, CPU and exhaust temperatures, every device with its temperature, start, critical and state, and the last 20 checks. The page reloads itself and turns red if it stops being updated.
+For a view of the fans without reading logs, set `STATUS_PAGE` and the controller rewrites one HTML file every check: the fan profile and speed, each fan's speed with the bias or a running test, what is driving the fans, inlet, CPU and exhaust temperatures, every device with its temperature, start, critical and state, and the last 20 checks. The page reloads itself and turns red if it stops being updated.
 
 The container doesn't serve it. Map a folder into the container and point a web server you already run at the same folder, for example with SWAG:
 
@@ -430,6 +462,9 @@ A profile is a shareable file with a tested setup for one kind of server: the cu
 | `docker exec <container> fan-setup --profiles` | List the server profiles you saved and the ones in the image |
 | `docker exec <container> fan-setup --save-profile <name>` | Save your setup as a profile in `/config/profiles/` |
 | `docker exec <container> fan-setup --load-profile <name>` | Apply a profile's group limits and print its container settings |
+| `docker exec <container> fan-test on fan <N> <+X, -X or X> [for <minutes>]` | Nudge or hold single fans for a while, on top of the curve. See [Fan test](#fan-test) |
+| `docker exec <container> fan-test off` | End a fan test (or a fan map) now |
+| `docker exec -d <container> fan-test map` | Find which fans cool which device, unattended, in about 4 hours. See [Fan map](#fan-map) |
 
 <p align="right">(<a href="#top">back to top</a>)</p>
 

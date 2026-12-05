@@ -690,8 +690,8 @@ while true; do
         apply_user_fan_control_profile
       fi
     fi
-    # FAN_SPEED_BIAS (extra_devices.sh) : raises some fans above the speed just applied, nothing when unset
-    apply_fan_speed_bias "$FAN_SPEED_WITH_ESCALATION"
+    # FAN_SPEED_BIAS and fan-test (extra_devices.sh) : single fans set apart from the speed just applied, nothing when unused
+    apply_per_fan_speeds "$FAN_SPEED_WITH_ESCALATION"
     compute_extra_devices_comment
     if [ -n "$EXTRA_DEVICES_COMMENT" ] && [ "$COMMENT" == " -" ]; then
       COMMENT="$EXTRA_DEVICES_COMMENT"
