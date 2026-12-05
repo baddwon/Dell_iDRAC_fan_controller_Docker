@@ -53,6 +53,15 @@ function extra_device_group_title() {
   esac
 }
 
+function extra_device_group_column_title() {
+  case "$1" in
+    hdd)   echo "HDD" ;;
+    nvme)  echo "NVMe" ;;
+    gpu)   echo "GPU" ;;
+    other) echo "Other" ;;
+  esac
+}
+
 function is_extra_devices_enabled() {
   [ "${EXTRA_DEVICES:-false}" == "true" ]
 }
@@ -438,13 +447,24 @@ function refresh_extra_devices() {
   if [ "$(stat -c %Y "$DEVICES_CONF" 2>/dev/null)" != "${DEVICES_CONF_LOADED_MTIME:-}" ]; then
     load_devices_conf || return 0
   fi
-  local ID ENABLED START CRITICAL TEMPERATURE PLACED
+  local ID ENABLED START CRITICAL TEMPERATURE PLACED GROUP
   local -r CPU_START="$CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" CPU_CRITICAL="$CPU_TEMPERATURE_THRESHOLD"
+  local -A TABLE_HOTTEST=() TABLE_HOTTEST_NAME=() TABLE_IDLE=()
   for ID in "${EXTRA_DEVICE_IDS[@]}"; do
     IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
+    [ "$ENABLED" == yes ] || [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ] || continue
+    TEMPERATURE=$(read_extra_device_temperature "$ID")
+    # The table shows every present device, enabled or not : it is a temperature column like Inlet
+    GROUP="${EXTRA_DEVICE_GROUP[$ID]}"
+    if [ "$TEMPERATURE" == idle ]; then
+      TABLE_IDLE[$GROUP]=1
+    elif [ -n "$TEMPERATURE" ] && { [ -z "${TABLE_HOTTEST[$GROUP]:-}" ] || (( TEMPERATURE > TABLE_HOTTEST[$GROUP] )); }; then
+      TABLE_HOTTEST[$GROUP]=$TEMPERATURE
+      # "i915 (0000:84:00.0)" reads as "i915" : the address is in fan-setup --list
+      TABLE_HOTTEST_NAME[$GROUP]="${EXTRA_DEVICE_NAME[$ID]%% (*}"
+    fi
     [ "$ENABLED" == yes ] || continue
     if ! [[ "$START" =~ ^[0-9]+$ && "$CRITICAL" =~ ^[0-9]+$ ]] || (( START >= CRITICAL )); then continue; fi
-    TEMPERATURE=$(read_extra_device_temperature "$ID")
     if [ -z "$TEMPERATURE" ]; then
       EXTRA_DEVICES_MISSING+=("${EXTRA_DEVICE_NAME[$ID]}")
       continue
@@ -460,6 +480,51 @@ function refresh_extra_devices() {
       EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE=$PLACED
       EXTRA_DEVICES_HOTTEST_NAME="${EXTRA_DEVICE_NAME[$ID]} ${TEMPERATURE}°C"
     fi
+  done
+  # One cell per column of the heading : the group's hottest device, "spun down" when all of it is, "-"
+  # when nothing could be read
+  local WIDTH CELL
+  EXTRA_DEVICES_TABLE_CELLS=""
+  for GROUP in $EXTRA_DEVICES_TABLE_GROUPS; do
+    WIDTH=${EXTRA_DEVICES_TABLE_NAME_WIDTH[$GROUP]}
+    if [ -n "${TABLE_HOTTEST[$GROUP]:-}" ]; then
+      # The number is padded apart from "°C" : "°" is two bytes in the container's POSIX locale
+      printf -v CELL '  %*s %3s' "$WIDTH" "${TABLE_HOTTEST_NAME[$GROUP]:0:$WIDTH}" "${TABLE_HOTTEST[$GROUP]}"
+      CELL+="°C"
+    elif [ -n "${TABLE_IDLE[$GROUP]:-}" ]; then
+      printf -v CELL '  %*s' "$((WIDTH + 6))" "spun down"
+    else
+      printf -v CELL '  %*s' "$((WIDTH + 6))" "-"
+    fi
+    EXTRA_DEVICES_TABLE_CELLS+="$CELL"
+  done
+}
+
+# The columns the table gains after Exhaust : one per group that has devices, sized once at startup for
+# its longest device name. Empty when the feature is off, so the table is then exactly the stock one
+EXTRA_DEVICES_TABLE_GROUPS=""
+EXTRA_DEVICES_TABLE_HEADING=""
+EXTRA_DEVICES_TABLE_CELLS=""
+declare -A EXTRA_DEVICES_TABLE_NAME_WIDTH=()
+function build_extra_devices_table_heading() {
+  local GROUP ID NAME WIDTH HEADING
+  EXTRA_DEVICES_TABLE_GROUPS=""
+  EXTRA_DEVICES_TABLE_HEADING=""
+  for GROUP in $EXTRA_DEVICE_GROUPS; do
+    WIDTH=0
+    for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+      [ "${EXTRA_DEVICE_GROUP[$ID]}" == "$GROUP" ] || continue
+      NAME="${EXTRA_DEVICE_NAME[$ID]%% (*}"
+      (( ${#NAME} > WIDTH )) && WIDTH=${#NAME}
+    done
+    (( WIDTH > 0 )) || continue
+    # Wide enough for "spun down", and never wider than a name worth reading
+    (( WIDTH < 3 )) && WIDTH=3
+    (( WIDTH > 16 )) && WIDTH=16
+    EXTRA_DEVICES_TABLE_NAME_WIDTH[$GROUP]=$WIDTH
+    EXTRA_DEVICES_TABLE_GROUPS+="$GROUP "
+    printf -v HEADING '  %*s' "$((WIDTH + 6))" "$(extra_device_group_column_title "$GROUP")"
+    EXTRA_DEVICES_TABLE_HEADING+="$HEADING"
   done
 }
 
@@ -562,6 +627,7 @@ function start_extra_devices() {
     return 0
   fi
   local ID ENABLED START CRITICAL COUNT=0
+  build_extra_devices_table_heading
   echo "Extra devices: Enabled ($DEVICES_CONF)"
   for ID in "${EXTRA_DEVICE_IDS[@]}"; do
     IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"

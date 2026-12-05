@@ -183,6 +183,34 @@ function test_a_hot_device_is_placed_on_the_cpu_scale_and_drives_the_curve() {
   assert_empty "$EXTRA_DEVICES_DRIVING"
 }
 
+function test_the_table_shows_the_hottest_device_of_each_group() {
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  build_extra_devices_table_heading
+  refresh_extra_devices
+
+  # Every group with devices gets a column, enabled or not : they are temperatures, like Inlet
+  assert_equals "hdd nvme gpu " "$EXTRA_DEVICES_TABLE_GROUPS" "no column for a group without devices"
+  assert_contains "$EXTRA_DEVICES_TABLE_HEADING" "HDD"
+  assert_contains "$EXTRA_DEVICES_TABLE_HEADING" "NVMe"
+  assert_contains "$EXTRA_DEVICES_TABLE_HEADING" "GPU"
+  assert_contains "$EXTRA_DEVICES_TABLE_CELLS" "frigate  45°C" "frigate is the hottest drive"
+  assert_contains "$EXTRA_DEVICES_TABLE_CELLS" "cache  45°C" "the NVMe group is shown though it is not enabled"
+  assert_contains "$EXTRA_DEVICES_TABLE_CELLS" "i915  49°C" "a GPU is named without its PCI address"
+  # Each cell is as wide as its heading, so the columns stay aligned (°C counted as two columns)
+  local -r CELLS_WITHOUT_DEGREES="${EXTRA_DEVICES_TABLE_CELLS//°/x}"
+  assert_equals "${#EXTRA_DEVICES_TABLE_HEADING}" "${#CELLS_WITHOUT_DEGREES}"
+}
+
+function test_a_group_that_is_all_spun_down_says_so() {
+  export EXTRA_DEVICES=true
+  given_unraid_disks "disk1|ST12000NM001G-2MV103_ZTN0W2JN|*" "disk2|ST12000NM001G-2MV103_ZLW2KJAV|*"
+  rescan_extra_devices > /dev/null
+  build_extra_devices_table_heading
+  refresh_extra_devices
+  assert_contains "$EXTRA_DEVICES_TABLE_CELLS" "spun down"
+}
+
 function test_a_device_at_its_critical_temperature_is_overheating() {
   given_the_cpu_scale
   given_the_flex_bay_enabled
