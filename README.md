@@ -320,7 +320,9 @@ Every parameter has a default value except `IDRAC_USERNAME` and `IDRAC_PASSWORD`
   - **This half has never run against a real iDRAC.** It was built from attribute dumps posted on [#360](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/issues/360) by owners of seven machines, and its test suite runs against a mock built from them — a good mock, and not a server. Nothing it does can pin your fans or change a fan speed : it writes one attribute, on the slots reporting a third-party card, and puts Dell's own value back when the container stops. If it misbehaves on your hardware, the log names the exact path to set it by hand, and reporting it on that issue is welcome.
 - `KEEP_THIRD_PARTY_PCIE_CARD_COOLING_RESPONSE_STATE_ON_EXIT` parameter is a boolean that decides what becomes of the third-party PCIe card cooling response when the container stops : `true` leaves it as the container set it, `false` restores Dell's own. **Default** value is false.
 - `EXTRA_DEVICES` parameter is a boolean that turns on watching other devices (hard drives, NVMe drives, GPUs and other PCIe cards) alongside the CPUs. See [Extra devices](#extra-devices-drives-nvme-gpus). **Default** value is false, and with it the container behaves exactly as it does without this feature.
-- `FAN_SPEED_BIAS` parameter gives some fans more air than others, as percentage points added to each fan in fan order, e.g. `20,15,10,0,0,0`. Only with `EXTRA_DEVICES=true`. See [Fan speed bias](#fan-speed-bias). **Default** value is empty: every fan runs at the same speed.
+- `FAN_SPEED_BIAS` parameter runs the fans at one end of the chassis faster while the server is cool, by this many percentage points at the edge fan, from 0 to 30. Only with `EXTRA_DEVICES=true`. See [Fan speed bias](#fan-speed-bias). **Default** value is empty: every fan runs at the same speed.
+- `FAN_SPEED_BIAS_SIDE` parameter is the end that gets the bias: `left` (the fan 1 end) or `right`. **Default** value is `left`.
+- `FAN_SPEED_BIAS_SPLIT` parameter is the share of the fans that get a bias, in percent, from 1 to 100. **Default** value is `50`.
 - `MONITORING_ONLY_MODE` parameter is a boolean that allows to run the container in a read-only, monitoring-only mode: temperatures are still read and logged at each `CHECK_INTERVAL`, but no fan control profile (neither the user-defined one nor Dell's default) and no third-party PCIe card cooling response change is ever sent to the server. Useful to observe temperatures and validate your `FAN_SPEED`/`CPU_TEMPERATURE_THRESHOLD` values before letting the container actually take control of the fans. **Default** value is false.
 
 The boolean parameters above accept **only the lowercase literals `true` and `false`**, and the container refuses to start on anything else — `True`, `TRUE`, `1`, `on` and `yes` included. This is not pickiness: these parameters are dispatched by running their value, so those spellings used to be taken as `false` without a word. `MONITORING_ONLY_MODE=True` would take control of the fans on a server you had explicitly asked the container to leave alone, while logging "Monitoring only mode: Disabled".
@@ -389,15 +391,15 @@ status              = present    # missing : the drive was not found on the last
 
 ### Fan speed bias
 
-Every fan normally runs at the speed the curve picks. `FAN_SPEED_BIAS` lets the fans on one side run faster while the server is cool, for a hot spot such as the R730xd's rear flex bay, whose drives are cooled by fans 1 and 2:
+Every fan normally runs at the speed the curve picks. A fan speed bias lets the fans at one end of the chassis run faster while the server is cool, for a hot spot the CPUs don't cover, such as the R730xd's rear flex bay:
 
 ```
--e FAN_SPEED_BIAS=20,15,10,0,0,0
+-e FAN_SPEED_BIAS=20 -e FAN_SPEED_BIAS_SIDE=left -e FAN_SPEED_BIAS_SPLIT=50
 ```
 
-- One number per fan, in fan order (fan 1 first), each from 0 to 30 percentage points. A graded ramp like the one above keeps neighbouring fans close, so the slower ones don't let air loop back.
-- The bias is whole at `FAN_SPEED` and fades out to none half way up to `HIGH_FAN_SPEED`. A hot server runs every fan at one speed, as Dell's own profile does.
-- With `FAN_SPEED=30`, `HIGH_FAN_SPEED=75` and the example above: 50/45/40/30/30/30% at rest, about 51/49/46/41/41/41% at 41%, and one speed for all from 53%.
+- **Sides**: left and right are as you face the front of the server, with air flowing from front to rear. The controller only knows fan numbers, so `left` means the fan 1 end and `right` the end with the highest fan number. On most servers fan 1 is on the left, but check yours: set two fans higher with the bias and watch which temperatures drop. Each server profile records which side fan 1 is on.
+- **Spread**: `FAN_SPEED_BIAS_SPLIT` of the fans get a bias (rounded to the nearest fan, at least one). The edge fan gets the whole `FAN_SPEED_BIAS`, and the bias steps down to half of it on the innermost biased fan, so neighbouring fans stay close and the slower ones don't let air loop back. With 6 fans, the example above gives fans 1 to 6 +20, +15, +10, +0, +0, +0. The number of fans is read from the iDRAC's fan sensors at start.
+- **Fade**: the bias is whole at `FAN_SPEED` and fades out to none half way up to `HIGH_FAN_SPEED`. A hot server runs every fan at one speed, as Dell's own profile does. With `FAN_SPEED=30` and `HIGH_FAN_SPEED=75`, the example gives 50/45/40/30/30/30% at rest, about 51/49/46/41/41/41% at 41%, and one speed for all from 53%.
 - No fan is ever set below the curve. Dell's default profile and the missing-device boost are unchanged.
 - The table gains a "Fans %" column with the speed each fan was given. If the iDRAC refuses to set a fan on its own, the bias switches itself off and every fan follows the curve.
 

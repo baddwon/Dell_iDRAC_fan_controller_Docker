@@ -35,7 +35,8 @@ function setup_test_context() {
   # Extra devices (extra_devices.sh) : off, and every path it reads pointed inside the case's own
   # temporary directory, so no case reads the machine the suite runs on
   export EXTRA_DEVICES=false
-  export FAN_SPEED_BIAS=""
+  export FAN_SPEED_BIAS="" FAN_SPEED_BIAS_SIDE="left" FAN_SPEED_BIAS_SPLIT="50"
+  unset MOCK_IPMITOOL_SDR_FAN_OUTPUT
   export DEVICES_CONF="$TEST_TEMPORARY_DIRECTORY/config/devices.conf"
   export EXTRA_DEVICES_SYS_ROOT="$TEST_TEMPORARY_DIRECTORY/sys"
   export UNRAID_EMHTTP="$TEST_TEMPORARY_DIRECTORY/emhttp"
