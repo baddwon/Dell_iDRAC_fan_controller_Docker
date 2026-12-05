@@ -584,3 +584,175 @@ function test_html_in_a_device_name_is_shown_as_text() {
   html_escape ESCAPED '<b>"disk" & co</b>'
   assert_equals '&lt;b&gt;&quot;disk&quot; &amp; co&lt;/b&gt;' "$ESCAPED"
 }
+
+# --- fan test ---------------------------------------------------------------------------------------
+
+function given_a_test_in_devices_conf() {
+  # The [test] section written last wins over the one rescan_extra_devices() wrote
+  printf '\n[test]\nenabled = yes\nends = %s\n' "$1" >> "$DEVICES_CONF"
+  shift
+  local LINE
+  for LINE in "$@"; do echo "$LINE" >> "$DEVICES_CONF"; done
+}
+
+function test_a_test_nudges_and_holds_single_fans_on_top_of_the_curve() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  given_a_test_in_devices_conf "$(( $(date +%s) + 600 ))" "fan 4 = +20" "fan 6 = 35"
+
+  # The first check's comment is the controller's own : the test is named from the second on
+  local -r OUTPUT=$(run_controller "$CONTROLLER_TEMPERATURE_LINE_PATTERN" 2)
+
+  # The CPUs at 33°C keep every fan at FAN_SPEED (50%)
+  assert_contains "$OUTPUT" "50/50/50/70/50/35"
+  assert_contains "$OUTPUT" "Test on, 10 min left: fan 4 +20, fan 6 35%."
+  assert_not_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x03 0x46")" "fan 4 at 70%"
+  assert_not_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x05 0x23")" "fan 6 held at 35%"
+  assert_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x00 ")" "a fan the test leaves alone follows the curve"
+}
+
+function test_a_test_rides_on_the_bias() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  export EXTRA_DEVICES=true FAN_SPEED_BIAS=20
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  given_a_test_in_devices_conf "$(( $(date +%s) + 600 ))" "fan 1 = -10" "fan 5 = +5"
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "60/65/60/50/55/50" "the bias gives 70/65/60/50/50/50, the test moves fans 1 and 5"
+}
+
+function test_a_test_past_its_end_switches_itself_off() {
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  EXTRA_DEVICES_NUMBER_OF_FANS=6
+  given_a_test_in_devices_conf "$(( FAKE_NOW - 1 ))" "fan 4 = +20"
+  load_devices_conf
+  FAN_TEST_ACTIVE=true
+
+  read_fan_test
+  compute_per_fan_speeds 50
+  compute_extra_devices_comment
+
+  assert_equals "false" "$FAN_TEST_ACTIVE"
+  assert_equals "50 50 50 50 50 50" "$EXTRA_DEVICES_FAN_SPEEDS"
+  assert_contains "$EXTRA_DEVICES_COMMENT" "Test over, back to normal."
+  load_devices_conf
+  assert_equals "no" "$FAN_TEST_ENABLED" "written off, so a restart does not bring it back"
+}
+
+function test_a_test_switched_on_by_hand_gets_the_default_length() {
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  EXTRA_DEVICES_NUMBER_OF_FANS=6
+  given_a_test_in_devices_conf "" "fan 2 = 80" "fan 9 = 50" "fan 3 = fast"
+  load_devices_conf
+
+  read_fan_test
+
+  assert_equals "true" "$FAN_TEST_ACTIVE"
+  assert_equals "30" "$FAN_TEST_MINUTES_LEFT"
+  assert_equals "$(( FAKE_NOW + 1800 ))" "$FAN_TEST_ENDS"
+  assert_contains "$FAN_TEST_TEXT" "fan 2 80%"
+  assert_contains "$FAN_TEST_TEXT" "ignored:"
+  assert_equals "|80||||" "$(IFS="|"; echo "${FAN_TEST_CHANGES[*]}")" "only fan 2 is changed, fan 9 is past the 6 fans"
+}
+
+function test_fan_test_writes_the_test_and_off_ends_it() {
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+
+  local -r OUTPUT=$(run_fan_setup --test on fan 3-4 +20 fan 6 70 for 15)
+  load_devices_conf
+
+  assert_contains "$OUTPUT" "Test on, 15 min left"
+  assert_contains "$OUTPUT" "fan 3 +20, fan 4 +20, fan 6 70%"
+  assert_equals "yes" "$FAN_TEST_ENABLED"
+  assert_equals "+20 +20 70" "${FAN_TEST_FANS[3]} ${FAN_TEST_FANS[4]} ${FAN_TEST_FANS[6]}"
+  assert_contains "$(cat "$DEVICES_CONF")" "[device serial:S0M42EC0]" "the devices are kept"
+
+  assert_contains "$(run_fan_setup --test off)" "Test off"
+  load_devices_conf
+  assert_equals "no" "$FAN_TEST_ENABLED"
+  assert_contains "$(run_fan_setup --test)" "No test running"
+}
+
+function test_a_bad_fan_test_changes_nothing() {
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  local -r BEFORE=$(cat "$DEVICES_CONF")
+
+  local -r OUTPUT=$(run_fan_setup --test on fan 4 fast for 999)
+
+  assert_contains "$OUTPUT" "Nothing was changed"
+  assert_contains "$OUTPUT" "\"fast\" is not a fan value"
+  assert_contains "$OUTPUT" "\"999\" is not a test length"
+  assert_equals "$BEFORE" "$(cat "$DEVICES_CONF")"
+}
+
+function test_the_status_page_shows_a_running_test() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  given_a_test_in_devices_conf "$(( $(date +%s) + 600 ))" "fan 4 = +20"
+  export STATUS_PAGE="$TEST_TEMPORARY_DIRECTORY/status/fan.html"
+  rm -rf "${STATUS_PAGE%/*}"
+  mkdir -p "${STATUS_PAGE%/*}"
+
+  # Two checks : the page is written just after the first one's line, which run_controller may stop at
+  run_controller "$CONTROLLER_TEMPERATURE_LINE_PATTERN" 2 > /dev/null
+
+  assert_contains "$(cat "$STATUS_PAGE" 2>/dev/null)" "<div id=\"test\">Test on, 10 min left: fan 4 +20."
+}
+
+# --- fan map (fan-test map) -------------------------------------------------------------------------
+
+function test_a_fan_map_raises_single_fans_then_neighbours_up_to_four() {
+  source "$REPO_ROOT/fan-setup.sh" --source-only 2>/dev/null || true
+  local -r STEPS=$(map_steps 6 | tr '\n' ';')
+  assert_equals "1;2;3;4;5;6;1 2;2 3;3 4;4 5;5 6;1 2 3;2 3 4;3 4 5;4 5 6;1 2 3 4;2 3 4 5;3 4 5 6;" "$STEPS"
+  assert_equals "1;2;" "$(map_steps 2 | tr '\n' ';')" "never every fan at once"
+}
+
+function test_a_fan_map_suggests_the_fewest_fans_that_do_most_of_the_work() {
+  source "$REPO_ROOT/fan-setup.sh" --source-only 2>/dev/null || true
+  MAP_COLUMNS=(inlet exhaust frigate cache) MAP_STOPPED=""
+
+  local -r REPORT=$(map_report 6 30 30 8 "1|0 -5 -30 -2" "2|0 -2 -10 -1" "1 2|0 -8 -35 -3")
+
+  assert_contains "$REPORT" "frigate            fans = 1        (-3.0 °C ; the best was -3.5 °C with fans 1-2)"
+  assert_contains "$REPORT" "exhaust            no set of fans moved it 1 °C or more"
+  assert_contains "$REPORT" "cache              no set of fans moved it 1 °C or more"
+  assert_contains "$REPORT" "frigate               -3.0    -1.0    -3.5"
+}
+
+function test_fan_test_map_plans_and_runs_through_the_test_switch() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  export EXTRA_DEVICES=true IDRAC_HOST=local
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+
+  assert_contains "$(run_fan_setup --test map plan)" "18 steps raising fans to 60% for 8 minutes"
+
+  local -r OUTPUT=$(MAP_SAMPLE_SECONDS=60 MAP_SLEEP_SECONDS=0 run_fan_setup --test map step 2 rest 1 settle 2)
+  load_devices_conf
+
+  assert_contains "$OUTPUT" "Suggested zones"
+  assert_contains "$OUTPUT" "The fans are back to normal."
+  assert_equals "no" "$FAN_TEST_ENABLED" "the test switch is left off"
+  local -r CSV=$(cat "${DEVICES_CONF%/*}"/fan-map/fan-map-*.csv)
+  assert_contains "$CSV" "time,step,fans %,inlet,exhaust,CPU 1,CPU 2,"
+  assert_contains "$CSV" ",fans 3-6,30/30/60/60/60/60,"
+}

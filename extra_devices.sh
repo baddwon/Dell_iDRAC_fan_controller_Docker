@@ -235,10 +235,13 @@ function discover_extra_devices() {
 
 # --- devices.conf ---------------------------------------------------------------------------------
 
-# Loads DEVICES_CONF into EXTRA_GROUP_* and EXTRA_DEVICE_* maps. Lines are "key = value", a "#" starts a
-# comment, sections are "[group <name>]" and "[device <id>]"
+# Loads DEVICES_CONF into EXTRA_GROUP_*, EXTRA_DEVICE_* and FAN_TEST_* maps. Lines are "key = value", a
+# "#" starts a comment, sections are "[group <name>]", "[device <id>]" and "[test]"
 function load_devices_conf() {
   declare -gA EXTRA_GROUP_ENABLED=() EXTRA_GROUP_START=() EXTRA_GROUP_CRITICAL=()
+  declare -gA FAN_TEST_FANS=()
+  FAN_TEST_ENABLED=no
+  FAN_TEST_ENDS=""
   declare -gA EXTRA_DEVICE_GROUP=() EXTRA_DEVICE_NAME=() EXTRA_DEVICE_MODEL=() EXTRA_DEVICE_SOURCE=() \
     EXTRA_DEVICE_ENABLED=() EXTRA_DEVICE_START=() EXTRA_DEVICE_CRITICAL=() EXTRA_DEVICE_PUBLISHED_CRITICAL=() \
     EXTRA_DEVICE_STATUS=()
@@ -252,6 +255,10 @@ function load_devices_conf() {
     if [[ "$LINE" =~ ^\[(group|device)[[:space:]]+([^]]+)\]$ ]]; then
       KIND=${BASH_REMATCH[1]}; SECTION=$(trimmed "${BASH_REMATCH[2]}")
       [ "$KIND" == device ] && EXTRA_DEVICE_IDS+=("$SECTION")
+      continue
+    fi
+    if [ "$LINE" == "[test]" ]; then
+      KIND="test"; SECTION="test"
       continue
     fi
     [[ "$LINE" == *=* ]] || continue
@@ -270,6 +277,10 @@ function load_devices_conf() {
       device:critical) EXTRA_DEVICE_CRITICAL[$SECTION]=$VALUE ;;
       device:published_critical) EXTRA_DEVICE_PUBLISHED_CRITICAL[$SECTION]=$VALUE ;;
       device:status) EXTRA_DEVICE_STATUS[$SECTION]=$VALUE ;;
+      test:enabled) FAN_TEST_ENABLED=$VALUE ;;
+      test:ends) FAN_TEST_ENDS=$VALUE ;;
+      # "fan 4" : the number is kept as written, read_fan_test() checks it
+      test:fan\ *) FAN_TEST_FANS[${KEY#fan }]=$VALUE ;;
     esac
   done < "$DEVICES_CONF"
   DEVICES_CONF_LOADED_MTIME=$(stat -c %Y "$DEVICES_CONF" 2>/dev/null)
@@ -363,6 +374,7 @@ HEADER
         echo "status              = ${EXTRA_DEVICE_STATUS[$ID]:-present}"
       done
     done
+    write_fan_test_section
   } > "$TEMPORARY" && mv "$TEMPORARY" "$DEVICES_CONF"
 }
 
@@ -448,6 +460,7 @@ function refresh_extra_devices() {
   if [ "$(stat -c %Y "$DEVICES_CONF" 2>/dev/null)" != "${DEVICES_CONF_LOADED_MTIME:-}" ]; then
     load_devices_conf || return 0
   fi
+  read_fan_test
   local ID ENABLED START CRITICAL TEMPERATURE PLACED GROUP
   local -r CPU_START="$CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" CPU_CRITICAL="$CPU_TEMPERATURE_THRESHOLD"
   local -A TABLE_HOTTEST=() TABLE_HOTTEST_NAME=() TABLE_IDLE=()
@@ -502,11 +515,11 @@ function refresh_extra_devices() {
     fi
     EXTRA_DEVICES_TABLE_CELLS+="$CELL"
   done
-  # The bias column reads "-" until apply_fan_speed_bias() fills it : a cycle that hands the fans to
+  # The Fans % column reads "-" until apply_per_fan_speeds() fills it : a cycle that hands the fans to
   # Dell never gets that far, and its row must still line up
-  EXTRA_DEVICES_TABLE_CELLS_WITHOUT_BIAS=$EXTRA_DEVICES_TABLE_CELLS
-  if $FAN_SPEED_BIAS_ENABLED; then
-    printf -v CELL '  %*s' "$FAN_SPEED_BIAS_COLUMN_WIDTH" "-"
+  EXTRA_DEVICES_TABLE_CELLS_WITHOUT_FANS=$EXTRA_DEVICES_TABLE_CELLS
+  if (( EXTRA_DEVICES_NUMBER_OF_FANS > 0 )); then
+    printf -v CELL '  %*s' "$FANS_COLUMN_WIDTH" "-"
     EXTRA_DEVICES_TABLE_CELLS+="$CELL"
   fi
 }
@@ -610,10 +623,16 @@ function compute_extra_devices_comment() {
       COMMENT="The CPUs drive the fan curve again."
     fi
   fi
-  if [ -z "$COMMENT" ] && $FAN_SPEED_BIAS_ENABLED && [ "$FAN_SPEED_BIAS_SPEEDS" != "$FAN_SPEED_BIAS_PREVIOUS_SPEEDS" ]; then
-    COMMENT="Fans biased to ${FAN_SPEED_BIAS_SPEEDS// //}%."
+  if [ -z "$COMMENT" ] && ! $FAN_TEST_ACTIVE && $FAN_SPEED_BIAS_ENABLED && [ "$EXTRA_DEVICES_FAN_SPEEDS" != "$EXTRA_DEVICES_PREVIOUS_FAN_SPEEDS" ]; then
+    COMMENT="Fans biased to ${EXTRA_DEVICES_FAN_SPEEDS// //}%."
   fi
-  FAN_SPEED_BIAS_PREVIOUS_SPEEDS=$FAN_SPEED_BIAS_SPEEDS
+  EXTRA_DEVICES_PREVIOUS_FAN_SPEEDS=$EXTRA_DEVICES_FAN_SPEEDS
+  # A test is named on every check it runs, so nobody reads the log without seeing it
+  if $FAN_TEST_ACTIVE; then
+    COMMENT="Test on, $FAN_TEST_MINUTES_LEFT min left: $FAN_TEST_TEXT.${COMMENT:+ $COMMENT}"
+  elif $FAN_TEST_JUST_ENDED; then
+    COMMENT="Test over, back to normal.${COMMENT:+ $COMMENT}"
+  fi
   EXTRA_DEVICES_PREVIOUS_MISSING=$MISSING
   EXTRA_DEVICES_PREVIOUS_DRIVING=$EXTRA_DEVICES_DRIVING
   # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
@@ -656,6 +675,7 @@ function start_extra_devices() {
   if ! $LINE_INTERPOLATION_ENABLED; then
     echo "  Note: HIGH_FAN_SPEED is not set, so devices can only hand the fans to Dell at their critical temperature"
   fi
+  count_the_fans
   start_fan_speed_bias
 }
 
@@ -674,10 +694,7 @@ FAN_SPEED_BIAS_SIDE="${FAN_SPEED_BIAS_SIDE:-left}"
 FAN_SPEED_BIAS_SPLIT="${FAN_SPEED_BIAS_SPLIT:-50}"
 FAN_SPEED_BIAS_ENABLED=false
 FAN_SPEED_BIAS_POINTS=()
-FAN_SPEED_BIAS_COLUMN_WIDTH=0
 FAN_SPEED_BIAS_SPEEDS=""
-FAN_SPEED_BIAS_PREVIOUS_SPEEDS=""
-FAN_SPEED_BIAS_REFUSED=false
 # The highest bias a fan may get. More than this between neighbours makes the slower fan's air loop back
 readonly MAXIMUM_FAN_SPEED_BIAS=30
 
@@ -714,21 +731,13 @@ function start_fan_speed_bias() {
   if ! [[ "$FAN_SPEED_BIAS_SPLIT" =~ ^[0-9]+$ ]] || (( 10#$FAN_SPEED_BIAS_SPLIT < 1 || 10#$FAN_SPEED_BIAS_SPLIT > 100 )); then
     print_configuration_error_and_exit "FAN_SPEED_BIAS_SPLIT" "$FAN_SPEED_BIAS_SPLIT" "the share of the fans that get a bias, in percent, from 1 to 100, e.g. 50"
   fi
-  # Fans are numbered by the iDRAC from 1, and fan N answers to identifier N - 1. The RPM sensors are
-  # read once : a server does not grow fans while the container runs
-  local NUMBER_OF_FANS
-  NUMBER_OF_FANS=$(ipmitool -I $IDRAC_LOGIN_STRING sdr type fan 2>/dev/null | grep -c 'RPM')
-  if (( NUMBER_OF_FANS < 2 || NUMBER_OF_FANS > 16 )); then
-    echo "Fan speed bias: Ignored, the iDRAC reports ${NUMBER_OF_FANS:-no} fan RPM sensors, it needs 2 to 16"
+  local -r NUMBER_OF_FANS="$EXTRA_DEVICES_NUMBER_OF_FANS"
+  if (( NUMBER_OF_FANS == 0 )); then
+    echo "Fan speed bias: Ignored, the iDRAC reports $EXTRA_DEVICES_FAN_RPM_SENSORS fan RPM sensors, it needs 2 to 16"
     return 0
   fi
   compute_fan_speed_bias_points "$NUMBER_OF_FANS" "$((10#$FAN_SPEED_BIAS))" "$FAN_SPEED_BIAS_SIDE" "$((10#$FAN_SPEED_BIAS_SPLIT))"
   FAN_SPEED_BIAS_ENABLED=true
-  # "100/100/100/100/100/100" is the widest the column can get
-  FAN_SPEED_BIAS_COLUMN_WIDTH=$(( NUMBER_OF_FANS * 4 - 1 ))
-  local HEADING
-  printf -v HEADING '  %*s' "$FAN_SPEED_BIAS_COLUMN_WIDTH" "Fans %"
-  EXTRA_DEVICES_TABLE_HEADING+="$HEADING"
   local FADE_OUT="not fading out (HIGH_FAN_SPEED is not set)"
   if $LINE_INTERPOLATION_ENABLED; then
     FADE_OUT="fading out to none at $(( (DECIMAL_FAN_SPEED + DECIMAL_HIGH_FAN_SPEED) / 2 ))%"
@@ -762,20 +771,175 @@ function compute_fan_speed_bias() {
   FAN_SPEED_BIAS_SPEEDS=$SPEEDS
 }
 
-# Called right after the user profile was applied at SPEED to every fan : raises the biased fans one by
-# one. The table's last column and the comment say what each fan was given
-function apply_fan_speed_bias() {
-  $FAN_SPEED_BIAS_ENABLED || return 0
+# --- fan test -------------------------------------------------------------------------------------
+# A short manual test on top of everything above : single fans nudged ("fan 4 = +20") or held ("fan 4 =
+# 70") until a time limit, then back to normal on its own. Kept in DEVICES_CONF's [test] section, so it
+# is set while the controller runs and read on its next check :
+#
+#   docker exec <container> fan-test on fan 4 +20 for 30     docker exec <container> fan-test off
+#
+# Safety is unchanged : a device at its critical temperature or a hot CPU hands the fans to Dell, test
+# or not, and the test only ever rides on a user profile that was actually applied
+readonly FAN_TEST_DEFAULT_MINUTES=30
+# shellcheck disable=SC2034 # read by fan-setup.sh
+readonly FAN_TEST_MAXIMUM_MINUTES=240
+FAN_TEST_ENABLED=no
+FAN_TEST_ENDS=""
+declare -A FAN_TEST_FANS=()
+FAN_TEST_ACTIVE=false
+FAN_TEST_JUST_ENDED=false
+FAN_TEST_TEXT=""
+FAN_TEST_MINUTES_LEFT=0
+# One entry per fan, in fan order : "+20", "-10", "70" or nothing
+FAN_TEST_CHANGES=()
+
+# A test value is "+N" or "-N" (points added to what the fan would get) or "N" (the fan held at N%)
+function is_a_fan_test_value() {
+  [[ "$1" =~ ^[+-]?[0-9]+$ ]] && (( 10#${1#[+-]} <= 100 ))
+}
+
+# "fan 4 +20, fan 3 70%" : what a test changes, as the log and fan-test say it
+function describe_fan_test() {
+  local FAN TEXT=""
+  for FAN in $(printf '%s\n' "${!FAN_TEST_FANS[@]}" | sort -n); do
+    TEXT+="${TEXT:+, }fan $FAN ${FAN_TEST_FANS[$FAN]}"
+    [[ "${FAN_TEST_FANS[$FAN]}" == [+-]* ]] || TEXT+="%"
+  done
+  echo "$TEXT"
+}
+
+# The [test] section as write_devices_conf() writes it
+function write_fan_test_section() {
+  local FAN
+  cat <<'TEST'
+
+# --------------------------------------------------------------------------------------------------
+#  Test : nudge or hold single fans for a while, on top of the curve and the bias
+#      docker exec <container> fan-test on fan 4 +20 for 30     (minutes, 30 if left out, 240 at most)
+#      docker exec <container> fan-test off
+#  fan N = +X adds X points to what fan N gets, fan N = X holds it at X%. It ends on its own at "ends"
+#  (seconds since 1970). A device at its critical temperature or a hot CPU still hands the fans to Dell
+# --------------------------------------------------------------------------------------------------
+[test]
+TEST
+  echo "enabled = $FAN_TEST_ENABLED"
+  echo "ends    = $FAN_TEST_ENDS"
+  for FAN in $(printf '%s\n' "${!FAN_TEST_FANS[@]}" | sort -n); do
+    echo "fan $FAN = ${FAN_TEST_FANS[$FAN]}"
+  done
+}
+
+# Called each check, after DEVICES_CONF is loaded : sets FAN_TEST_ACTIVE, FAN_TEST_CHANGES, FAN_TEST_TEXT
+# and FAN_TEST_MINUTES_LEFT. A test past its end is switched off in DEVICES_CONF, so a restart does not
+# bring it back ; one switched on by hand without an end gets the default length
+function read_fan_test() {
+  local -r WAS_ACTIVE=$FAN_TEST_ACTIVE
+  FAN_TEST_ACTIVE=false
+  FAN_TEST_JUST_ENDED=false
+  FAN_TEST_CHANGES=()
+  FAN_TEST_TEXT=""
+  [ "$FAN_TEST_ENABLED" == yes ] || { $WAS_ACTIVE && FAN_TEST_JUST_ENDED=true; return 0; }
+  local NOW
+  NOW=$(extra_devices_now)
+  if ! [[ "$FAN_TEST_ENDS" =~ ^[0-9]+$ ]]; then
+    FAN_TEST_ENDS=$(( NOW + FAN_TEST_DEFAULT_MINUTES * 60 ))
+    write_devices_conf
+  fi
+  if (( NOW >= FAN_TEST_ENDS )); then
+    FAN_TEST_ENABLED=no
+    write_devices_conf
+    $WAS_ACTIVE && FAN_TEST_JUST_ENDED=true
+    return 0
+  fi
+  if (( EXTRA_DEVICES_NUMBER_OF_FANS == 0 )); then
+    FAN_TEST_TEXT="ignored, the iDRAC reports no fan this container can set on its own"
+    FAN_TEST_ACTIVE=true
+    FAN_TEST_MINUTES_LEFT=$(( (FAN_TEST_ENDS - NOW + 59) / 60 ))
+    return 0
+  fi
+  local FAN VALUE IGNORED=""
+  for (( FAN = 1; FAN <= EXTRA_DEVICES_NUMBER_OF_FANS; FAN++ )); do FAN_TEST_CHANGES+=(""); done
+  for FAN in "${!FAN_TEST_FANS[@]}"; do
+    VALUE=${FAN_TEST_FANS[$FAN]}
+    if [[ "${FAN// /}" =~ ^[0-9]+$ ]] && (( 10#${FAN// /} >= 1 && 10#${FAN// /} <= EXTRA_DEVICES_NUMBER_OF_FANS )) && is_a_fan_test_value "$VALUE"; then
+      FAN_TEST_CHANGES[10#${FAN// /} - 1]=$VALUE
+    else
+      IGNORED+="${IGNORED:+, }fan $FAN = $VALUE"
+    fi
+  done
+  FAN_TEST_TEXT=$(describe_fan_test)
+  [ -n "$IGNORED" ] && FAN_TEST_TEXT+=" (ignored: $IGNORED)"
+  FAN_TEST_MINUTES_LEFT=$(( (FAN_TEST_ENDS - NOW + 59) / 60 ))
+  FAN_TEST_ACTIVE=true
+}
+
+# --- per-fan speeds -------------------------------------------------------------------------------
+# The bias and the test both set fans one by one, after the user profile set every fan at once. Fans are
+# numbered by the iDRAC from 1, and fan N answers to identifier N - 1
+EXTRA_DEVICES_NUMBER_OF_FANS=0
+EXTRA_DEVICES_FAN_RPM_SENSORS=0
+EXTRA_DEVICES_FAN_SPEEDS=""
+EXTRA_DEVICES_PREVIOUS_FAN_SPEEDS=""
+FANS_COLUMN_WIDTH=0
+PER_FAN_SPEEDS_REFUSED=false
+
+# The fans are counted once, from the iDRAC's RPM sensors : a server does not grow fans while the
+# container runs. 0 when there are fewer than 2 or more than 16, and then no fan is set on its own
+function count_the_fans() {
+  EXTRA_DEVICES_FAN_RPM_SENSORS=$(ipmitool -I $IDRAC_LOGIN_STRING sdr type fan 2>/dev/null | grep -c 'RPM')
+  EXTRA_DEVICES_NUMBER_OF_FANS=0
+  (( EXTRA_DEVICES_FAN_RPM_SENSORS >= 2 && EXTRA_DEVICES_FAN_RPM_SENSORS <= 16 )) || return 0
+  EXTRA_DEVICES_NUMBER_OF_FANS=$EXTRA_DEVICES_FAN_RPM_SENSORS
+  # "100/100/100/100/100/100" is the widest the column can get
+  FANS_COLUMN_WIDTH=$(( EXTRA_DEVICES_NUMBER_OF_FANS * 4 - 1 ))
+  local HEADING
+  printf -v HEADING '  %*s' "$FANS_COLUMN_WIDTH" "Fans %"
+  EXTRA_DEVICES_TABLE_HEADING+="$HEADING"
+}
+
+# Every fan's speed for a curve speed : the bias first, then the test, as "50 45 40 50 30 30" in
+# EXTRA_DEVICES_FAN_SPEEDS
+function compute_per_fan_speeds() {
   local -r SPEED="$1"
-  compute_fan_speed_bias "$SPEED"
+  local -a SPEEDS=()
+  local I CHANGE
+  if $FAN_SPEED_BIAS_ENABLED; then
+    compute_fan_speed_bias "$SPEED"
+    read -r -a SPEEDS <<< "$FAN_SPEED_BIAS_SPEEDS"
+  else
+    for (( I = 0; I < EXTRA_DEVICES_NUMBER_OF_FANS; I++ )); do SPEEDS+=("$SPEED"); done
+  fi
+  if $FAN_TEST_ACTIVE; then
+    for I in "${!FAN_TEST_CHANGES[@]}"; do
+      CHANGE=${FAN_TEST_CHANGES[$I]}
+      [ -n "$CHANGE" ] || continue
+      case "$CHANGE" in
+        +*) SPEEDS[I]=$(( SPEEDS[I] + 10#${CHANGE#+} )) ;;
+        -*) SPEEDS[I]=$(( SPEEDS[I] - 10#${CHANGE#-} )) ;;
+        *) SPEEDS[I]=$(( 10#$CHANGE )) ;;
+      esac
+      (( SPEEDS[I] > 100 )) && SPEEDS[I]=100
+      (( SPEEDS[I] < 0 )) && SPEEDS[I]=0
+    done
+  fi
+  EXTRA_DEVICES_FAN_SPEEDS="${SPEEDS[*]}"
+}
+
+# Called right after the user profile was applied at SPEED to every fan : sets the fans the bias or the
+# test give another speed, one by one. The table's last column and the comment say what each fan got
+function apply_per_fan_speeds() {
+  EXTRA_DEVICES_FAN_SPEEDS=""
+  (( EXTRA_DEVICES_NUMBER_OF_FANS > 0 )) || return 0
+  local -r SPEED="$1"
+  compute_per_fan_speeds "$SPEED"
   local CELL
-  printf -v CELL '  %*s' "$FAN_SPEED_BIAS_COLUMN_WIDTH" "${FAN_SPEED_BIAS_SPEEDS// //}"
-  EXTRA_DEVICES_TABLE_CELLS="${EXTRA_DEVICES_TABLE_CELLS_WITHOUT_BIAS}${CELL}"
+  printf -v CELL '  %*s' "$FANS_COLUMN_WIDTH" "${EXTRA_DEVICES_FAN_SPEEDS// //}"
+  EXTRA_DEVICES_TABLE_CELLS="${EXTRA_DEVICES_TABLE_CELLS_WITHOUT_FANS}${CELL}"
   # Only on top of a profile that was actually applied : not in monitoring only mode, not over Dell's
   [[ "$CURRENT_FAN_CONTROL_PROFILE" == User* && "$CURRENT_FAN_CONTROL_PROFILE" != *"not applied"* ]] || return 0
-  $FAN_SPEED_BIAS_REFUSED && return 0
+  $PER_FAN_SPEEDS_REFUSED && return 0
   local -a FANS
-  read -r -a FANS <<< "$FAN_SPEED_BIAS_SPEEDS"
+  read -r -a FANS <<< "$EXTRA_DEVICES_FAN_SPEEDS"
   local I FAN_IDENTIFIER FAN_HEXADECIMAL_SPEED STDERR
   for I in "${!FANS[@]}"; do
     (( FANS[I] == SPEED )) && continue
@@ -785,9 +949,9 @@ function apply_fan_speed_bias() {
     STDERR=$(ipmitool -I $IDRAC_LOGIN_STRING raw 0x30 0x30 0x02 "$FAN_IDENTIFIER" "$FAN_HEXADECIMAL_SPEED" 2>&1 >/dev/null)
     # shellcheck disable=SC2181  # $? here is the command substitution above
     if [ $? -ne 0 ]; then
-      # Refused once, refused for good : every fan stays at the curve speed, as without a bias
-      FAN_SPEED_BIAS_REFUSED=true
-      print_error "Fan $((I + 1)) could not be set on its own, fan speed bias switched off, every fan follows the curve. ipmitool said: $STDERR"
+      # Refused once, refused for good : every fan stays at the curve speed, as without a bias or a test
+      PER_FAN_SPEEDS_REFUSED=true
+      print_error "Fan $((I + 1)) could not be set on its own, fan speed bias and fan tests switched off, every fan follows the curve. ipmitool said: $STDERR"
       return 1
     fi
   done
@@ -836,7 +1000,12 @@ function write_status_page() {
     I=$((I + 1))
   done
   local FANS_TEXT="every fan the same"
-  $FAN_SPEED_BIAS_ENABLED && [ -n "$FAN_SPEED_BIAS_SPEEDS" ] && FANS_TEXT="${FAN_SPEED_BIAS_SPEEDS// //}%"
+  [ -n "$EXTRA_DEVICES_FAN_SPEEDS" ] && FANS_TEXT="${EXTRA_DEVICES_FAN_SPEEDS// //}%"
+  local TEST_BANNER=""
+  if $FAN_TEST_ACTIVE; then
+    html_escape TEST_BANNER "Test on, $FAN_TEST_MINUTES_LEFT min left: $FAN_TEST_TEXT. It ends on its own, or now with: fan-test off"
+    TEST_BANNER="<div id=\"test\">$TEST_BANNER</div>"
+  fi
   local DRIVING
   html_escape DRIVING "${EXTRA_DEVICES_HOTTEST_NAME:-the CPUs}"
   # The newest row first, the oldest dropped past STATUS_PAGE_HISTORY
@@ -876,9 +1045,11 @@ h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:20px 0 8px}.muted{colo
 .wrap{overflow-x:auto}table{border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:8px;width:100%}
 th,td{padding:5px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}th{color:var(--muted);font-weight:600}
 tr.raising-fans td:last-child{color:var(--warn)}tr.critical td:last-child,tr.not-read td:last-child{color:var(--bad);font-weight:600}tr.ok td:last-child{color:var(--good)}
+#test{background:var(--warn);color:#fff;padding:8px 12px;border-radius:8px;margin-bottom:12px;font-weight:600}
 #stale{display:none;background:var(--bad);color:#fff;padding:8px 12px;border-radius:8px;margin-bottom:12px}
 </style></head><body>
 <div id="stale">This page has not been updated for a while: is the fan controller still running?</div>
+$TEST_BANNER
 <h1>Fan controller</h1><div class="muted">Updated $TIME, every ${INTERVAL}s</div>
 <h2>Now</h2><div class="cards">
 <div class=card><span>Fan profile</span><b>$PROFILE</b></div>
