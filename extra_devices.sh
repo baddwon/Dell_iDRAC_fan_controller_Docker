@@ -439,6 +439,7 @@ EXTRA_DEVICES_PREVIOUS_MISSING=""
 # device. Leaves EXTRA_DEVICES_CRITICAL (label/temperature pairs), EXTRA_DEVICES_MISSING (names) and
 # EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE (with the name in EXTRA_DEVICES_HOTTEST_NAME)
 function refresh_extra_devices() {
+  EXTRA_DEVICES_TABLE_CELLS=""
   EXTRA_DEVICES_CRITICAL=()
   EXTRA_DEVICES_MISSING=()
   EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE=""
@@ -498,6 +499,13 @@ function refresh_extra_devices() {
     fi
     EXTRA_DEVICES_TABLE_CELLS+="$CELL"
   done
+  # The bias column reads "-" until apply_fan_speed_bias() fills it : a cycle that hands the fans to
+  # Dell never gets that far, and its row must still line up
+  EXTRA_DEVICES_TABLE_CELLS_WITHOUT_BIAS=$EXTRA_DEVICES_TABLE_CELLS
+  if $FAN_SPEED_BIAS_ENABLED; then
+    printf -v CELL '  %*s' "$FAN_SPEED_BIAS_COLUMN_WIDTH" "-"
+    EXTRA_DEVICES_TABLE_CELLS+="$CELL"
+  fi
 }
 
 # The columns the table gains after Exhaust : one per group that has devices, sized once at startup for
@@ -599,6 +607,10 @@ function compute_extra_devices_comment() {
       COMMENT="The CPUs drive the fan curve again."
     fi
   fi
+  if [ -z "$COMMENT" ] && $FAN_SPEED_BIAS_ENABLED && [ "$FAN_SPEED_BIAS_SPEEDS" != "$FAN_SPEED_BIAS_PREVIOUS_SPEEDS" ]; then
+    COMMENT="Fans biased to ${FAN_SPEED_BIAS_SPEEDS// //}%."
+  fi
+  FAN_SPEED_BIAS_PREVIOUS_SPEEDS=$FAN_SPEED_BIAS_SPEEDS
   EXTRA_DEVICES_PREVIOUS_MISSING=$MISSING
   EXTRA_DEVICES_PREVIOUS_DRIVING=$EXTRA_DEVICES_DRIVING
   # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
@@ -609,6 +621,7 @@ function compute_extra_devices_comment() {
 function start_extra_devices() {
   if ! is_extra_devices_enabled; then
     echo "Extra devices: Disabled"
+    [ -z "$FAN_SPEED_BIAS" ] || echo "Fan speed bias: Ignored, it needs EXTRA_DEVICES=true"
     return 0
   fi
   # What /sys and Unraid describe is the machine this container runs on : only worth anything when that
@@ -616,6 +629,7 @@ function start_extra_devices() {
   if $NETWORK_MODE && ! is_this_container_running_on_the_controlled_server; then
     EXTRA_DEVICES=false
     echo "Extra devices: Disabled, this container could not be shown to run on the server it cools ($SAME_MACHINE_VERDICT_REASON)"
+    [ -z "$FAN_SPEED_BIAS" ] || echo "Fan speed bias: Ignored, it needs extra devices"
     return 0
   fi
   if [ ! -r "$DEVICES_CONF" ]; then
@@ -639,4 +653,106 @@ function start_extra_devices() {
   if ! $LINE_INTERPOLATION_ENABLED; then
     echo "  Note: HIGH_FAN_SPEED is not set, so devices can only hand the fans to Dell at their critical temperature"
   fi
+  start_fan_speed_bias
+}
+
+# --- fan speed bias -------------------------------------------------------------------------------
+# FAN_SPEED_BIAS : percentage points added to each fan, in fan order, on top of the speed the curve
+# picked, e.g. "20,15,10,0,0,0". Full at FAN_SPEED, fading to nothing half way up to HIGH_FAN_SPEED, so
+# a hot server always runs every fan at one speed, as Dell's own profile does. Empty : every fan gets
+# the same speed, exactly as without this. Only with EXTRA_DEVICES=true
+FAN_SPEED_BIAS="${FAN_SPEED_BIAS:-}"
+FAN_SPEED_BIAS_ENABLED=false
+FAN_SPEED_BIAS_POINTS=()
+FAN_SPEED_BIAS_COLUMN_WIDTH=0
+FAN_SPEED_BIAS_SPEEDS=""
+FAN_SPEED_BIAS_PREVIOUS_SPEEDS=""
+FAN_SPEED_BIAS_REFUSED=false
+# The highest bias a fan may get. More than this between neighbours makes the slower fan's air loop back
+readonly MAXIMUM_FAN_SPEED_BIAS=30
+
+function start_fan_speed_bias() {
+  FAN_SPEED_BIAS_ENABLED=false
+  [ -n "$FAN_SPEED_BIAS" ] || return 0
+  local -a POINTS
+  read -r -a POINTS <<< "${FAN_SPEED_BIAS//,/ }"
+  local POINT
+  if (( ${#POINTS[@]} < 1 || ${#POINTS[@]} > 16 )); then
+    print_configuration_error_and_exit "FAN_SPEED_BIAS" "$FAN_SPEED_BIAS" "one whole number of percentage points per fan, in fan order, separated by commas, e.g. 20,15,10,0,0,0"
+  fi
+  for POINT in "${POINTS[@]}"; do
+    if ! [[ "$POINT" =~ ^[0-9]+$ ]] || (( 10#$POINT > MAXIMUM_FAN_SPEED_BIAS )); then
+      print_configuration_error_and_exit "FAN_SPEED_BIAS" "$FAN_SPEED_BIAS" "whole numbers from 0 to $MAXIMUM_FAN_SPEED_BIAS, one per fan in fan order, separated by commas, e.g. 20,15,10,0,0,0"
+    fi
+  done
+  FAN_SPEED_BIAS_POINTS=()
+  for POINT in "${POINTS[@]}"; do FAN_SPEED_BIAS_POINTS+=("$((10#$POINT))"); done
+  FAN_SPEED_BIAS_ENABLED=true
+  # "100/100/100/100/100/100" is the widest the column can get
+  FAN_SPEED_BIAS_COLUMN_WIDTH=$(( ${#FAN_SPEED_BIAS_POINTS[@]} * 4 - 1 ))
+  local HEADING
+  printf -v HEADING '  %*s' "$FAN_SPEED_BIAS_COLUMN_WIDTH" "Fans %"
+  EXTRA_DEVICES_TABLE_HEADING+="$HEADING"
+  local FADE_OUT="not fading out (HIGH_FAN_SPEED is not set)"
+  if $LINE_INTERPOLATION_ENABLED; then
+    FADE_OUT="fading out to none at $(( (DECIMAL_FAN_SPEED + DECIMAL_HIGH_FAN_SPEED) / 2 ))%"
+  fi
+  local LIST="" I
+  for I in "${!FAN_SPEED_BIAS_POINTS[@]}"; do LIST+="${LIST:+, }fan $((I + 1)) +${FAN_SPEED_BIAS_POINTS[$I]}"; done
+  echo "Fan speed bias: Enabled ($LIST at ${DECIMAL_FAN_SPEED}%, $FADE_OUT)"
+}
+
+# The speed of each fan for a curve speed, as "50 45 40 30 30 30" in FAN_SPEED_BIAS_SPEEDS
+function compute_fan_speed_bias() {
+  local -r SPEED="$1"
+  local -r LOW="$DECIMAL_FAN_SPEED"
+  # Twice the midpoint, so that the arithmetic below stays in whole numbers
+  local TWICE_MIDDLE=$(( 2 * SPEED ))
+  $LINE_INTERPOLATION_ENABLED && TWICE_MIDDLE=$(( DECIMAL_FAN_SPEED + DECIMAL_HIGH_FAN_SPEED ))
+  local I POINTS FAN SPEEDS=""
+  for I in "${!FAN_SPEED_BIAS_POINTS[@]}"; do
+    POINTS=${FAN_SPEED_BIAS_POINTS[$I]}
+    if ! $LINE_INTERPOLATION_ENABLED || (( SPEED <= LOW )); then
+      FAN=$(( SPEED + POINTS ))
+    elif (( 2 * SPEED >= TWICE_MIDDLE )); then
+      FAN=$SPEED
+    else
+      # Rounded to the nearest point
+      FAN=$(( SPEED + (2 * POINTS * (TWICE_MIDDLE - 2 * SPEED) + (TWICE_MIDDLE - 2 * LOW)) / (2 * (TWICE_MIDDLE - 2 * LOW)) ))
+    fi
+    (( FAN > 100 )) && FAN=100
+    SPEEDS+="${SPEEDS:+ }$FAN"
+  done
+  FAN_SPEED_BIAS_SPEEDS=$SPEEDS
+}
+
+# Called right after the user profile was applied at SPEED to every fan : raises the biased fans one by
+# one. The table's last column and the comment say what each fan was given
+function apply_fan_speed_bias() {
+  $FAN_SPEED_BIAS_ENABLED || return 0
+  local -r SPEED="$1"
+  compute_fan_speed_bias "$SPEED"
+  local CELL
+  printf -v CELL '  %*s' "$FAN_SPEED_BIAS_COLUMN_WIDTH" "${FAN_SPEED_BIAS_SPEEDS// //}"
+  EXTRA_DEVICES_TABLE_CELLS="${EXTRA_DEVICES_TABLE_CELLS_WITHOUT_BIAS}${CELL}"
+  # Only on top of a profile that was actually applied : not in monitoring only mode, not over Dell's
+  [[ "$CURRENT_FAN_CONTROL_PROFILE" == User* && "$CURRENT_FAN_CONTROL_PROFILE" != *"not applied"* ]] || return 0
+  $FAN_SPEED_BIAS_REFUSED && return 0
+  local -a FANS
+  read -r -a FANS <<< "$FAN_SPEED_BIAS_SPEEDS"
+  local I FAN_IDENTIFIER FAN_HEXADECIMAL_SPEED STDERR
+  for I in "${!FANS[@]}"; do
+    (( FANS[I] == SPEED )) && continue
+    # One substitution per statement : see issue #188 in functions.sh's set_log_timestamp()
+    printf -v FAN_IDENTIFIER '0x%02x' "$I"
+    printf -v FAN_HEXADECIMAL_SPEED '0x%02x' "${FANS[$I]}"
+    STDERR=$(ipmitool -I $IDRAC_LOGIN_STRING raw 0x30 0x30 0x02 "$FAN_IDENTIFIER" "$FAN_HEXADECIMAL_SPEED" 2>&1 >/dev/null)
+    # shellcheck disable=SC2181  # $? here is the command substitution above
+    if [ $? -ne 0 ]; then
+      # Refused once, refused for good : every fan stays at the curve speed, as without a bias
+      FAN_SPEED_BIAS_REFUSED=true
+      print_error "Fan $((I + 1)) could not be set on its own, fan speed bias switched off, every fan follows the curve. ipmitool said: $STDERR"
+      return 1
+    fi
+  done
 }
