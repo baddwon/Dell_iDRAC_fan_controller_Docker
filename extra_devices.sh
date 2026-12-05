@@ -621,7 +621,7 @@ function compute_extra_devices_comment() {
 function start_extra_devices() {
   if ! is_extra_devices_enabled; then
     echo "Extra devices: Disabled"
-    [ -z "$FAN_SPEED_BIAS" ] || echo "Fan speed bias: Ignored, it needs EXTRA_DEVICES=true"
+    [[ "${FAN_SPEED_BIAS:-0}" == "0" ]] || echo "Fan speed bias: Ignored, it needs EXTRA_DEVICES=true"
     return 0
   fi
   # What /sys and Unraid describe is the machine this container runs on : only worth anything when that
@@ -629,7 +629,7 @@ function start_extra_devices() {
   if $NETWORK_MODE && ! is_this_container_running_on_the_controlled_server; then
     EXTRA_DEVICES=false
     echo "Extra devices: Disabled, this container could not be shown to run on the server it cools ($SAME_MACHINE_VERDICT_REASON)"
-    [ -z "$FAN_SPEED_BIAS" ] || echo "Fan speed bias: Ignored, it needs extra devices"
+    [[ "${FAN_SPEED_BIAS:-0}" == "0" ]] || echo "Fan speed bias: Ignored, it needs extra devices"
     return 0
   fi
   if [ ! -r "$DEVICES_CONF" ]; then
@@ -657,11 +657,18 @@ function start_extra_devices() {
 }
 
 # --- fan speed bias -------------------------------------------------------------------------------
-# FAN_SPEED_BIAS : percentage points added to each fan, in fan order, on top of the speed the curve
-# picked, e.g. "20,15,10,0,0,0". Full at FAN_SPEED, fading to nothing half way up to HIGH_FAN_SPEED, so
-# a hot server always runs every fan at one speed, as Dell's own profile does. Empty : every fan gets
-# the same speed, exactly as without this. Only with EXTRA_DEVICES=true
+# Runs the fans at one end of the chassis faster than the rest, at low speeds only, for hardware the CPUs
+# do not cover (a rear drive cage, say). Three settings, all optional but the first :
+#   FAN_SPEED_BIAS        percentage points the edge fan gets on top of the curve, 0 to 30. Empty or 0 : off
+#   FAN_SPEED_BIAS_SIDE   left (the fan 1 end, the default) or right (the end with the highest fan number)
+#   FAN_SPEED_BIAS_SPLIT  share of the fans that get a bias, in percent, 50 by default
+# The biased fans ramp from half the bias next to the unbiased ones up to the whole bias at the edge, so 6
+# fans, 20, left, 50 give +20 +15 +10 +0 +0 +0. Full at FAN_SPEED, fading to nothing half way up to
+# HIGH_FAN_SPEED, so a hot server always runs every fan at one speed, as Dell's own profile does. Only with
+# EXTRA_DEVICES=true
 FAN_SPEED_BIAS="${FAN_SPEED_BIAS:-}"
+FAN_SPEED_BIAS_SIDE="${FAN_SPEED_BIAS_SIDE:-left}"
+FAN_SPEED_BIAS_SPLIT="${FAN_SPEED_BIAS_SPLIT:-50}"
 FAN_SPEED_BIAS_ENABLED=false
 FAN_SPEED_BIAS_POINTS=()
 FAN_SPEED_BIAS_COLUMN_WIDTH=0
@@ -671,25 +678,51 @@ FAN_SPEED_BIAS_REFUSED=false
 # The highest bias a fan may get. More than this between neighbours makes the slower fan's air loop back
 readonly MAXIMUM_FAN_SPEED_BIAS=30
 
+# The bias each fan gets, in fan order, for a number of fans : sets FAN_SPEED_BIAS_POINTS
+function compute_fan_speed_bias_points() {
+  local -r NUMBER_OF_FANS="$1" BIAS="$2" SIDE="$3" SPLIT="$4"
+  # Rounded to the nearest fan, and never none
+  local BIASED=$(( (NUMBER_OF_FANS * SPLIT + 50) / 100 ))
+  (( BIASED < 1 )) && BIASED=1
+  local I FROM_THE_EDGE POINTS
+  FAN_SPEED_BIAS_POINTS=()
+  for (( I = 0; I < NUMBER_OF_FANS; I++ )); do
+    FROM_THE_EDGE=$I
+    [ "$SIDE" == "right" ] && FROM_THE_EDGE=$(( NUMBER_OF_FANS - 1 - I ))
+    POINTS=0
+    if (( FROM_THE_EDGE < BIASED )); then
+      POINTS=$BIAS
+      # Half the bias on the innermost biased fan, rounded to the nearest point
+      (( BIASED > 1 )) && POINTS=$(( BIAS - (BIAS * FROM_THE_EDGE + BIASED - 1) / (2 * (BIASED - 1)) ))
+    fi
+    FAN_SPEED_BIAS_POINTS+=("$POINTS")
+  done
+}
+
 function start_fan_speed_bias() {
   FAN_SPEED_BIAS_ENABLED=false
-  [ -n "$FAN_SPEED_BIAS" ] || return 0
-  local -a POINTS
-  read -r -a POINTS <<< "${FAN_SPEED_BIAS//,/ }"
-  local POINT
-  if (( ${#POINTS[@]} < 1 || ${#POINTS[@]} > 16 )); then
-    print_configuration_error_and_exit "FAN_SPEED_BIAS" "$FAN_SPEED_BIAS" "one whole number of percentage points per fan, in fan order, separated by commas, e.g. 20,15,10,0,0,0"
+  [ -n "$FAN_SPEED_BIAS" ] && [ "$FAN_SPEED_BIAS" != "0" ] || return 0
+  if ! [[ "$FAN_SPEED_BIAS" =~ ^[0-9]+$ ]] || (( 10#$FAN_SPEED_BIAS > MAXIMUM_FAN_SPEED_BIAS )); then
+    print_configuration_error_and_exit "FAN_SPEED_BIAS" "$FAN_SPEED_BIAS" "a whole number of percentage points from 0 to $MAXIMUM_FAN_SPEED_BIAS, e.g. 20"
   fi
-  for POINT in "${POINTS[@]}"; do
-    if ! [[ "$POINT" =~ ^[0-9]+$ ]] || (( 10#$POINT > MAXIMUM_FAN_SPEED_BIAS )); then
-      print_configuration_error_and_exit "FAN_SPEED_BIAS" "$FAN_SPEED_BIAS" "whole numbers from 0 to $MAXIMUM_FAN_SPEED_BIAS, one per fan in fan order, separated by commas, e.g. 20,15,10,0,0,0"
-    fi
-  done
-  FAN_SPEED_BIAS_POINTS=()
-  for POINT in "${POINTS[@]}"; do FAN_SPEED_BIAS_POINTS+=("$((10#$POINT))"); done
+  if [ "$FAN_SPEED_BIAS_SIDE" != "left" ] && [ "$FAN_SPEED_BIAS_SIDE" != "right" ]; then
+    print_configuration_error_and_exit "FAN_SPEED_BIAS_SIDE" "$FAN_SPEED_BIAS_SIDE" "left (the fan 1 end) or right"
+  fi
+  if ! [[ "$FAN_SPEED_BIAS_SPLIT" =~ ^[0-9]+$ ]] || (( 10#$FAN_SPEED_BIAS_SPLIT < 1 || 10#$FAN_SPEED_BIAS_SPLIT > 100 )); then
+    print_configuration_error_and_exit "FAN_SPEED_BIAS_SPLIT" "$FAN_SPEED_BIAS_SPLIT" "the share of the fans that get a bias, in percent, from 1 to 100, e.g. 50"
+  fi
+  # Fans are numbered by the iDRAC from 1, and fan N answers to identifier N - 1. The RPM sensors are
+  # read once : a server does not grow fans while the container runs
+  local NUMBER_OF_FANS
+  NUMBER_OF_FANS=$(ipmitool -I $IDRAC_LOGIN_STRING sdr type fan 2>/dev/null | grep -c 'RPM')
+  if (( NUMBER_OF_FANS < 2 || NUMBER_OF_FANS > 16 )); then
+    echo "Fan speed bias: Ignored, the iDRAC reports ${NUMBER_OF_FANS:-no} fan RPM sensors, it needs 2 to 16"
+    return 0
+  fi
+  compute_fan_speed_bias_points "$NUMBER_OF_FANS" "$((10#$FAN_SPEED_BIAS))" "$FAN_SPEED_BIAS_SIDE" "$((10#$FAN_SPEED_BIAS_SPLIT))"
   FAN_SPEED_BIAS_ENABLED=true
   # "100/100/100/100/100/100" is the widest the column can get
-  FAN_SPEED_BIAS_COLUMN_WIDTH=$(( ${#FAN_SPEED_BIAS_POINTS[@]} * 4 - 1 ))
+  FAN_SPEED_BIAS_COLUMN_WIDTH=$(( NUMBER_OF_FANS * 4 - 1 ))
   local HEADING
   printf -v HEADING '  %*s' "$FAN_SPEED_BIAS_COLUMN_WIDTH" "Fans %"
   EXTRA_DEVICES_TABLE_HEADING+="$HEADING"
@@ -698,8 +731,8 @@ function start_fan_speed_bias() {
     FADE_OUT="fading out to none at $(( (DECIMAL_FAN_SPEED + DECIMAL_HIGH_FAN_SPEED) / 2 ))%"
   fi
   local LIST="" I
-  for I in "${!FAN_SPEED_BIAS_POINTS[@]}"; do LIST+="${LIST:+, }fan $((I + 1)) +${FAN_SPEED_BIAS_POINTS[$I]}"; done
-  echo "Fan speed bias: Enabled ($LIST at ${DECIMAL_FAN_SPEED}%, $FADE_OUT)"
+  for I in "${!FAN_SPEED_BIAS_POINTS[@]}"; do LIST+="${LIST:+ }+${FAN_SPEED_BIAS_POINTS[$I]}"; done
+  echo "Fan speed bias: Enabled ($FAN_SPEED_BIAS_SIDE side, $NUMBER_OF_FANS fans $LIST at ${DECIMAL_FAN_SPEED}%, $FADE_OUT)"
 }
 
 # The speed of each fan for a curve speed, as "50 45 40 30 30 30" in FAN_SPEED_BIAS_SPEEDS

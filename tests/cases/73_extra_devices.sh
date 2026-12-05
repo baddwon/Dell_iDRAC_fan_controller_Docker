@@ -394,25 +394,61 @@ function test_the_bias_never_takes_a_fan_past_100() {
   assert_equals "100 90" "$FAN_SPEED_BIAS_SPEEDS"
 }
 
+function given_six_fans() {
+  export MOCK_IPMITOOL_SDR_FAN_OUTPUT
+  MOCK_IPMITOOL_SDR_FAN_OUTPUT=$(for I in 1 2 3 4 5 6; do echo "Fan$I RPM        | 3${I}h | ok  |  7.$I | 9360 RPM"; done; echo "Fan Redundancy   | 75h | ok  |  7.1 | Fully Redundant")
+}
+
+function test_the_bias_spreads_over_the_split_from_the_chosen_side() {
+  compute_fan_speed_bias_points 6 20 left 50
+  assert_equals "20 15 10 0 0 0" "${FAN_SPEED_BIAS_POINTS[*]}" "half the fans, half the bias on the inner one"
+  compute_fan_speed_bias_points 6 20 right 50
+  assert_equals "0 0 0 10 15 20" "${FAN_SPEED_BIAS_POINTS[*]}" "mirrored"
+  compute_fan_speed_bias_points 6 20 left 34
+  assert_equals "20 10 0 0 0 0" "${FAN_SPEED_BIAS_POINTS[*]}" "a third of 6 fans is 2"
+  compute_fan_speed_bias_points 7 20 left 50
+  assert_equals "20 17 13 10 0 0 0" "${FAN_SPEED_BIAS_POINTS[*]}" "3.5 fans rounds up to 4"
+  compute_fan_speed_bias_points 4 15 left 1
+  assert_equals "15 0 0 0" "${FAN_SPEED_BIAS_POINTS[*]}" "never no fan at all"
+  compute_fan_speed_bias_points 4 20 left 100
+  assert_equals "20 17 13 10" "${FAN_SPEED_BIAS_POINTS[*]}" "every fan"
+}
+
 function test_the_controller_raises_the_biased_fans_one_by_one() {
   given_the_controller_runs_on_the_r730xd
   given_the_cpu_scale
-  export EXTRA_DEVICES=true FAN_SPEED_BIAS="20,15,10,0,0,0"
+  given_six_fans
+  export EXTRA_DEVICES=true FAN_SPEED_BIAS=20
   given_the_r730xd
 
   local -r OUTPUT=$(run_controller)
 
   # The CPUs at 33°C keep the curve at FAN_SPEED (50%), where the bias is whole
-  assert_contains "$OUTPUT" "Fan speed bias: Enabled (fan 1 +20, fan 2 +15, fan 3 +10, fan 4 +0, fan 5 +0, fan 6 +0 at 50%, fading out to none at 62%)"
+  assert_contains "$OUTPUT" "Fan speed bias: Enabled (left side, 6 fans +20 +15 +10 +0 +0 +0 at 50%, fading out to none at 62%)"
   assert_contains "$OUTPUT" "70/65/60/50/50/50"
   assert_not_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x00 0x46")" "fan 1 at 70%"
   assert_not_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x02 0x3c")" "fan 3 at 60%"
   assert_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x03 ")" "a fan with no bias is left to the broadcast command"
 }
 
-function test_a_bias_that_is_not_one_number_per_fan_stops_the_container() {
+function test_the_right_side_raises_the_last_fans() {
   given_the_controller_runs_on_the_r730xd
-  export EXTRA_DEVICES=true FAN_SPEED_BIAS="20,lots"
+  given_the_cpu_scale
+  given_six_fans
+  export EXTRA_DEVICES=true FAN_SPEED_BIAS=20 FAN_SPEED_BIAS_SIDE=right
+  given_the_r730xd
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "50/50/50/60/65/70"
+  assert_not_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x05 0x46")" "fan 6 at 70%"
+  assert_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x00 ")" "fan 1 is left alone"
+}
+
+function test_a_bias_that_is_not_a_number_stops_the_container() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  export EXTRA_DEVICES=true FAN_SPEED_BIAS="20,15,10,0,0,0"
   given_the_r730xd
 
   local -r OUTPUT=$(run_controller)
@@ -421,9 +457,32 @@ function test_a_bias_that_is_not_one_number_per_fan_stops_the_container() {
   assert_contains "$OUTPUT" "Invalid configuration"
 }
 
+function test_a_side_that_is_not_left_or_right_stops_the_container() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  export EXTRA_DEVICES=true FAN_SPEED_BIAS=20 FAN_SPEED_BIAS_SIDE=front
+  given_the_r730xd
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "FAN_SPEED_BIAS_SIDE"
+  assert_contains "$OUTPUT" "Invalid configuration"
+}
+
+function test_the_bias_is_ignored_without_fan_sensors() {
+  given_the_controller_runs_on_the_r730xd
+  export EXTRA_DEVICES=true FAN_SPEED_BIAS=20
+  given_the_r730xd
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "Fan speed bias: Ignored, the iDRAC reports 0 fan RPM sensors"
+  assert_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x00 ")" "no fan is set on its own"
+}
+
 function test_the_bias_is_ignored_with_the_kill_switch_off() {
   simulate_server "PowerEdge R730xd" --cpus 2 --cpu-temperatures "33 33"
-  export FAN_SPEED_BIAS="20,15,10,0,0,0"
+  export FAN_SPEED_BIAS=20
 
   local -r OUTPUT=$(run_controller)
 
