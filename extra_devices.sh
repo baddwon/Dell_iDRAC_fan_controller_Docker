@@ -628,7 +628,9 @@ function compute_extra_devices_comment() {
   fi
   EXTRA_DEVICES_PREVIOUS_FAN_SPEEDS=$EXTRA_DEVICES_FAN_SPEEDS
   # A test is named on every check it runs, so nobody reads the log without seeing it
-  if $FAN_TEST_ACTIVE; then
+  if $FAN_TEST_ACTIVE && $FAN_TEST_EASED; then
+    COMMENT="Test on, $FAN_TEST_MINUTES_LEFT min left, but past half way up the curve so no fan goes below it: $FAN_TEST_TEXT.${COMMENT:+ $COMMENT}"
+  elif $FAN_TEST_ACTIVE; then
     COMMENT="Test on, $FAN_TEST_MINUTES_LEFT min left: $FAN_TEST_TEXT.${COMMENT:+ $COMMENT}"
   elif $FAN_TEST_JUST_ENDED; then
     COMMENT="Test over, back to normal.${COMMENT:+ $COMMENT}"
@@ -779,7 +781,9 @@ function compute_fan_speed_bias() {
 #   docker exec <container> fan-test on fan 4 +20 for 30     docker exec <container> fan-test off
 #
 # Safety is unchanged : a device at its critical temperature or a hot CPU hands the fans to Dell, test
-# or not, and the test only ever rides on a user profile that was actually applied
+# or not, and the test only ever rides on a user profile that was actually applied. Past half way up the
+# curve (half way from start to critical, for a CPU or a device) a test can no longer hold a fan below
+# what the curve gives it : the fans ramp up as they would without a test
 readonly FAN_TEST_DEFAULT_MINUTES=30
 # shellcheck disable=SC2034 # read by fan-setup.sh
 readonly FAN_TEST_MAXIMUM_MINUTES=240
@@ -787,6 +791,7 @@ FAN_TEST_ENABLED=no
 FAN_TEST_ENDS=""
 declare -A FAN_TEST_FANS=()
 FAN_TEST_ACTIVE=false
+FAN_TEST_EASED=false
 FAN_TEST_JUST_ENDED=false
 FAN_TEST_TEXT=""
 FAN_TEST_MINUTES_LEFT=0
@@ -909,7 +914,14 @@ function compute_per_fan_speeds() {
   else
     for (( I = 0; I < EXTRA_DEVICES_NUMBER_OF_FANS; I++ )); do SPEEDS+=("$SPEED"); done
   fi
+  FAN_TEST_EASED=false
   if $FAN_TEST_ACTIVE; then
+    local -a CURVE=("${SPEEDS[@]}")
+    # Half way up the curve : the test may still raise a fan, no longer hold one below the curve
+    if $LINE_INTERPOLATION_ENABLED && [[ "${TEMPERATURE_FOR_THE_FAN_CURVE:-}" =~ ^[0-9]+$ ]] && \
+      (( 2 * TEMPERATURE_FOR_THE_FAN_CURVE >= CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION + CPU_TEMPERATURE_THRESHOLD )); then
+      FAN_TEST_EASED=true
+    fi
     for I in "${!FAN_TEST_CHANGES[@]}"; do
       CHANGE=${FAN_TEST_CHANGES[$I]}
       [ -n "$CHANGE" ] || continue
@@ -920,6 +932,7 @@ function compute_per_fan_speeds() {
       esac
       (( SPEEDS[I] > 100 )) && SPEEDS[I]=100
       (( SPEEDS[I] < 0 )) && SPEEDS[I]=0
+      $FAN_TEST_EASED && (( SPEEDS[I] < CURVE[I] )) && SPEEDS[I]=${CURVE[$I]}
     done
   fi
   EXTRA_DEVICES_FAN_SPEEDS="${SPEEDS[*]}"

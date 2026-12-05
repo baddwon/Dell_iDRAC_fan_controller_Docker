@@ -187,8 +187,16 @@ Dates are when the decision was made (America/Chicago).
   - 8 minutes per step, 4 minutes back at 30% between steps, 10 minutes to settle first. About 4 hours for 6 fans. All of it can be changed on the command line.
   - Each step is compared with the rest just before it, not with the start, so a room warming through the day doesn't count as cooling.
   - Every reading goes to a CSV in `/config/fan-map/`. The report lists each step's change per device and, for each device, the fewest fans giving at least 3/4 of its best cooling. Less than 1 °C from any set means "leave it to every fan".
-  - It stops at `CPU_TEMPERATURE_THRESHOLD` or a device's critical temperature, or on `fan-test off`, and always ends with the test switched off.
+  - It stops when a CPU or a device gets half way from its start to its critical temperature, or on `fan-test off`, and always ends with the test switched off.
 - **Next:** the report's suggestions are what the fan zones design (still waiting on baddwon's OK) would read.
+
+### 2026-12-05: tests ease off half way up the curve
+
+- **Problem:** a test holds fans at fixed speeds, which pauses the curve between start and critical. Only the critical hand-off to Dell was still active, so during a 4-hour map a drive could sit just under 55 °C with its fans at 30%. baddwon: "we should have put in some safer temps for this test".
+- **Chosen:**
+  - Past half way up the curve (the temperature it acts on is half way from start to critical), a test can still raise a fan but can't hold one below what the curve and bias give it. The fans ramp as normal, and the comment says why.
+  - The map stops at that same half-way point, for any CPU or device, enabled or only watched, because its numbers mean nothing once the fans follow the curve. It reports the steps it finished.
+- **Fixed with it:** the map's own limit check ran in a subshell and was never seen. It now sets a global.
 
 ## What each change touched
 
