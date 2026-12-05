@@ -419,6 +419,7 @@ docker exec <container> fan-test off                      # end it now
 - `+X` adds X points to what the fan would get, `-X` takes X off, a plain number holds the fan at that speed. A test lasts 1 to 240 minutes.
 - It is kept in the `[test]` section of `devices.conf`, so the controller picks it up on its next check. When it ends, the controller switches it off there and goes back to normal, so a restart doesn't bring it back.
 - During a test, the log's Comment column reads "Test on, N min left: ..." on every check (except one where the controller has its own news), the "Fans %" column shows what each fan got, and the status page shows a banner. The check after it ends says "Test over, back to normal."
+- Past half way up the curve (half way from start to critical, for a CPU or any enabled device), a test can still raise a fan but no longer hold one below the curve, so the fans ramp up as they normally would. The comment says so.
 - Safety doesn't change: a device at its critical temperature or a hot CPU hands the fans to Dell, test or not. Only with `EXTRA_DEVICES=true`, and only on a server whose iDRAC sets single fans (the same as the bias).
 
 #### Fan map
@@ -434,7 +435,7 @@ docker exec <container> fan-test off           # stop it early
 - Every 30 seconds it logs inlet, exhaust, the CPUs and every device in `devices.conf` to `/config/fan-map/fan-map-<date>.csv`.
 - At the end it writes `/config/fan-map/fan-map-<date>.txt`: how far each reading moved in each step against the rest just before it (so a room warming up doesn't count), and for each device the fewest fans that gave at least 3/4 of its best cooling. That's what goes in a profile, and what an AI assistant needs to write one (see [PROFILE-GUIDE.md](PROFILE-GUIDE.md)).
 - `base`, `boost`, `step`, `rest` and `settle` change the plan, e.g. `fan-test map step 15` for slow-changing spinning drives.
-- It works through the same `[test]` section, so the controller stays in charge of safety. It also stops on its own when a CPU reaches `CPU_TEMPERATURE_THRESHOLD` or a device reaches its critical temperature, and always ends with the fans back to normal.
+- It works through the same `[test]` section, so the controller stays in charge of safety. It stops on its own, with the steps it finished in the report, as soon as a CPU or any device gets half way from its start to its critical temperature (57 °C for CPUs on a 45 to 70 °C curve, 47 °C for drives at 40 to 55 °C). It always ends with the fans back to normal.
 
 ### Status page
 

@@ -296,7 +296,8 @@ function fan_test() {
 # does not count. Every reading goes to a CSV file, and the result is a table of how far each device
 # cooled in each step, with the smallest set of fans that does most of the work. It drives the fans
 # through the [test] section like "fan-test on", so the controller's safety stays in charge, and stops
-# early when anything reaches its critical temperature or "fan-test off" is run
+# early when a CPU or a device gets half way from its start to its critical temperature (where the
+# controller stops holding test fans below the curve), or when "fan-test off" is run
 MAP_SAMPLE_SECONDS="${MAP_SAMPLE_SECONDS:-30}"
 MAP_DIRECTORY="${MAP_DIRECTORY:-${DEVICES_CONF%/*}/fan-map}"
 
@@ -344,10 +345,12 @@ function map_hold() {
   write_devices_conf
 }
 
-# One reading of everything : "inlet exhaust cpu... device..." in the order of the CSV heading, "-"
-# for what could not be read. Sets MAP_TOO_HOT when something is at its limit
+# One reading of everything into MAP_READING : "inlet exhaust cpu... device..." in the order of the CSV
+# heading, "-" for what could not be read. Sets MAP_TOO_HOT when something is half way from its start to
+# its critical. Globals, not an echo : a $(...) caller would lose MAP_TOO_HOT
 function map_reading() {
-  local LINE NAME VALUE ID TEMPERATURE CRITICAL ENABLED START READING="" CPU_LIMIT="${CPU_TEMPERATURE_THRESHOLD:-70}"
+  local NAME VALUE ID TEMPERATURE CRITICAL ENABLED START READING=""
+  local -r CPU_LIMIT=$(( (${CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION:-50} + ${CPU_TEMPERATURE_THRESHOLD:-70} + 1) / 2 ))
   local INLET="-" EXHAUST="-" CPUS=""
   MAP_TOO_HOT=""
   while IFS='|' read -r NAME _ _ _ VALUE; do
@@ -358,7 +361,7 @@ function map_reading() {
       *Exhaust*) EXHAUST=$VALUE ;;
       *)
         CPUS+="${CPUS:+ }$VALUE"
-        (( VALUE >= CPU_LIMIT )) && MAP_TOO_HOT="a CPU at ${VALUE}°C"
+        (( VALUE >= CPU_LIMIT )) && MAP_TOO_HOT="a CPU at ${VALUE}°C, half way to its threshold"
         ;;
     esac
   done <<< "$(map_ipmitool sdr type temperature 2>/dev/null | grep degrees)"
@@ -367,12 +370,12 @@ function map_reading() {
     TEMPERATURE=$(read_extra_device_temperature "$ID")
     [[ "$TEMPERATURE" =~ ^[0-9]+$ ]] || TEMPERATURE="-"
     IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
-    if [[ "$TEMPERATURE" =~ ^[0-9]+$ && "$CRITICAL" =~ ^[0-9]+$ ]] && (( TEMPERATURE >= CRITICAL )); then
-      MAP_TOO_HOT="${EXTRA_DEVICE_NAME[$ID]} at ${TEMPERATURE}°C"
+    if [[ "$TEMPERATURE" =~ ^[0-9]+$ && "$START" =~ ^[0-9]+$ && "$CRITICAL" =~ ^[0-9]+$ ]] && (( 2 * TEMPERATURE >= START + CRITICAL )); then
+      MAP_TOO_HOT="${EXTRA_DEVICE_NAME[$ID]} at ${TEMPERATURE}°C, half way from its start to its critical"
     fi
     READING+=" $TEMPERATURE"
   done
-  echo "$READING"
+  MAP_READING=$READING
 }
 
 # Runs one phase : holds the fans, logs a reading every MAP_SAMPLE_SECONDS, and leaves the mean of the
@@ -388,10 +391,11 @@ function map_phase() {
     # "fan-test off", or the controller switching the test off, ends the map
     load_devices_conf
     if [ "$FAN_TEST_ENABLED" != yes ]; then MAP_STOPPED="the test was switched off"; return 1; fi
-    READING=$(map_reading)
+    map_reading
+    READING=$MAP_READING
     printf -v TIME '%(%Y-%m-%d %H:%M:%S)T' -1
     echo "$TIME,$LABEL,$HELD_SPEEDS,${READING// /,}" >> "$MAP_CSV"
-    if [ -n "$MAP_TOO_HOT" ]; then MAP_STOPPED="$MAP_TOO_HOT, at its limit"; return 1; fi
+    if [ -n "$MAP_TOO_HOT" ]; then MAP_STOPPED="$MAP_TOO_HOT"; return 1; fi
     [ "$I" -eq "$((SAMPLES - 1))" ] && PREVIOUS=$READING
   done
   local -a LAST BEFORE

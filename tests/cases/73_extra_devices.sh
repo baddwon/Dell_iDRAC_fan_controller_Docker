@@ -556,7 +556,8 @@ function test_the_status_page_shows_the_check_and_every_device() {
   rm -rf "${STATUS_PAGE%/*}"
   mkdir -p "${STATUS_PAGE%/*}"
 
-  run_controller > /dev/null
+  # Two checks : the page is written just after the first one's line, which run_controller may stop at
+  run_controller "$CONTROLLER_TEMPERATURE_LINE_PATTERN" 2 > /dev/null
   local -r PAGE=$(cat "$STATUS_PAGE" 2>/dev/null)
 
   assert_contains "$PAGE" "<title>Fan controller</title>"
@@ -744,6 +745,9 @@ function test_fan_test_map_plans_and_runs_through_the_test_switch() {
   given_the_r730xd
   rescan_extra_devices > /dev/null
 
+  # Every device far below half way to its critical, so the map runs to the end
+  sed -i 's/^start .*/start     = 50/; s/^critical .*/critical  = 90/' "$DEVICES_CONF"
+
   assert_contains "$(run_fan_setup --test map plan)" "18 steps raising fans to 60% for 8 minutes"
 
   local -r OUTPUT=$(MAP_SAMPLE_SECONDS=60 MAP_SLEEP_SECONDS=0 run_fan_setup --test map step 2 rest 1 settle 2)
@@ -755,4 +759,33 @@ function test_fan_test_map_plans_and_runs_through_the_test_switch() {
   local -r CSV=$(cat "${DEVICES_CONF%/*}"/fan-map/fan-map-*.csv)
   assert_contains "$CSV" "time,step,fans %,inlet,exhaust,CPU 1,CPU 2,"
   assert_contains "$CSV" ",fans 3-6,30/30/60/60/60/60,"
+}
+
+function test_past_half_way_up_the_curve_a_test_no_longer_holds_fans_below_it() {
+  given_the_controller_runs_on_the_r730xd
+  given_the_cpu_scale
+  given_six_fans
+  given_the_flex_bay_enabled
+  given_a_test_in_devices_conf "$(( $(date +%s) + 600 ))" "fan 1 = 30" "fan 2 = +20"
+
+  local -r OUTPUT=$(run_controller "$CONTROLLER_TEMPERATURE_LINE_PATTERN" 2)
+
+  # frigate at 45°C, half way from 35 to 55, counts as 55°C : half way up the 40 -> 70°C curve, 62%
+  assert_contains "$OUTPUT" "62/82/62/62/62/62" "fan 1 is not held at 30% below the curve, fan 2 is still raised"
+  assert_contains "$OUTPUT" "past half way up the curve so no fan goes below it"
+  assert_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x00 0x1e")" "fan 1 is never sent 30%"
+}
+
+function test_a_fan_map_stops_half_way_to_critical() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  export EXTRA_DEVICES=true IDRAC_HOST=local
+  given_the_flex_bay_enabled
+
+  # frigate at 45°C is half way from 35 to 55
+  local -r OUTPUT=$(MAP_SAMPLE_SECONDS=60 MAP_SLEEP_SECONDS=0 run_fan_setup --test map step 2 rest 1 settle 2)
+  load_devices_conf
+
+  assert_contains "$OUTPUT" "Stopped early : frigate at 45°C, half way from its start to its critical"
+  assert_equals "no" "$FAN_TEST_ENABLED" "the test switch is left off"
 }
