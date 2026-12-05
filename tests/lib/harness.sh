@@ -46,6 +46,9 @@ function setup_test_context() {
   EXTRA_DEVICES_MISSING_BOOST=0
   EXTRA_DEVICES_PREVIOUS_DRIVING=""
   EXTRA_DEVICES_PREVIOUS_MISSING=""
+  EXTRA_DEVICES_TABLE_GROUPS=""
+  EXTRA_DEVICES_TABLE_HEADING=""
+  EXTRA_DEVICES_TABLE_CELLS=""
   DEVICES_CONF_LOADED_MTIME=""
 
   # Values Dell_iDRAC_fan_controller.sh computes before entering its loop
