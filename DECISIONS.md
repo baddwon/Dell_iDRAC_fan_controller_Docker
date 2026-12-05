@@ -158,8 +158,9 @@ Dates are when the decision was made (America/Chicago).
   | 5 | CPU 2 |
   | 6 | the ConnectX-3 (riser 1, slot 3), which has no sensor |
 
-  Front bays run 0 to 3 across the top row, 4 to 7 in the middle and 8 to 11 at the bottom. Empty bays have fillers. 12 and 13 are the rear flex bay.
-- **Measured the same day with `fan-test map`** (13 of 18 steps, base 35%, raised 65%): rear left (flex bay, NVMe) = fans 1 and 2; the GPU = fans 4 and 5 (−10.5 °C together), not 3 and 4 as the photo suggested; CPU 1 = fans 2 and 3; CPU 2 = fans 4 and 5; the front drives moved 2 °C or less with any set. Raising fans 1 to 3 warmed the GPU and CPU 2 by about 4 °C, which is the cost of the left bias seen that morning.
+  Front bays count down the columns, 3 to a column: 0 to 2 in the left column (top to bottom), then 3 to 5, 6 to 8 and 9 to 11 on the right. Empty bays have fillers. 12 and 13 are the rear flex bay.
+- **Correction, same day:** the first write-up said the front bays ran across the rows. The corner bays (0 top left, 11 bottom right) fit either order, so it was a guess. The iDRAC disk Blink (Storage, Physical Disks, Blink) on bays 0, 2, 5 and 11 lit top left, bottom of column 1, bottom of column 2 and bottom right, which only fits columns. Lesson: blink one middle bay before writing a bay order.
+- **Measured the same day with `fan-test map`** (13 of 18 steps, base 35%, raised 65%): rear left (flex bay, NVMe) = fans 1 and 2; the GPU = fans 4 and 5 (−10.5 °C together), not 3 and 4 as the photo suggested; CPU 1 = fans 2 and 3; CPU 2 = fans 4 and 5; the front drives moved 2 °C or less with any set (weak hints by column: left column fans 1 and 2, then 2 and 3, 4 and 5, and the right column fans 5 and 6). Raising fans 1 to 3 warmed the GPU and CPU 2 by about 4 °C, which is the cost of the left bias seen that morning.
 - The shipped R730xd profile now carries this map: one `fan N` line per fan and a `bays` line in `[server]`, which shows when the profile loads. `PROFILE-GUIDE.md` and its AI prompt ask for the same lines.
 - **Proposed, not agreed yet:** fan zones, where a group or a device drives only its own fans. baddwon asked to test the idea first, which led to the fan test below.
 

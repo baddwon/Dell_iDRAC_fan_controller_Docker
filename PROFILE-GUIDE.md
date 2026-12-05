@@ -34,7 +34,7 @@ fans       = 6                         # "ipmitool sdr type fan" lines ending in
 fan 1 side = left                      # facing the front
 fan 1      = rear flex bay, and the NVMe carrier above it   # optional : what each fan cools, one line per fan
 fan 2      = rear flex bay and CPU 1
-bays       = front 0 to 3 across the top row, 4 to 7 the middle, 8 to 11 the bottom ; 12 and 13 are the rear flex bay
+bays       = front bays count down the columns : 0 to 2 on the left, top to bottom, then 3 to 5, 6 to 8, 9 to 11 ; 12 and 13 are the rear flex bay
 notes      = What you tested and what you saw.
 
 [settings]                             # container settings, all optional
@@ -54,7 +54,7 @@ critical = 55                          # °C where the fans go to Dell's own pro
 
 Rules:
 
-- `[server]` is for people: any `key = value` line is fine there and is shown when the profile loads. `fan N` lines (what each fan cools, as far as you know) and `bays` (how the bay numbers lie on the front) make a profile far more useful to the next person with the same server.
+- `[server]` is for people: any `key = value` line is fine there and is shown when the profile loads. `fan N` lines (what each fan cools, as far as you know) and `bays` (how the bay numbers lie on the front) make a profile far more useful to the next person with the same server. Check the bay order by blinking a few disks from the iDRAC (Storage, Physical Disks, Blink), including one in the middle: the corner bays alone fit both row and column order.
 - Sections are `[server]`, `[settings]` and `[group hdd]`, `[group nvme]`, `[group gpu]`, `[group other]`. A `#` starts a comment.
 - `[settings]` may only hold the seven settings above. They follow the same rules as in the README: speeds 0 to 100, `FAN_SPEED_BIAS` 0 to 30, `FAN_SPEED_BIAS_SIDE` left or right, `FAN_SPEED_BIAS_SPLIT` 1 to 100, and the CPU start below `CPU_TEMPERATURE_THRESHOLD`.
 - In a group, `enabled` is yes or no, and `start` must be below `critical`, both whole °C.
@@ -114,7 +114,7 @@ cat /config/fan-map/fan-map-*.txt          # 5. optional : a fan map report (fan
 
 > You are helping me write a fan profile for the Dell iDRAC fan controller (Docker image with `EXTRA_DEVICES=true`). A profile is an INI-style text file with these sections, and nothing else:
 >
-> - `[server]` with `model`, `layout`, `fans`, `fan 1 side` (left or right, facing the front of the server, air flowing front to rear), one `fan N` line per fan saying what it sits in front of (from the chassis layout of this model, marked as a guess unless I tested it), `bays` (how the drive bay numbers lie on the front) and `notes`.
+> - `[server]` with `model`, `layout`, `fans`, `fan 1 side` (left or right, facing the front of the server, air flowing front to rear), one `fan N` line per fan saying what it sits in front of (from the chassis layout of this model, marked as a guess unless I tested it), `bays` (how the drive bay numbers lie on the front, marked as a guess unless I blinked the disks to check) and `notes`.
 > - `[settings]` with only these keys, each optional: `FAN_SPEED` (0 to 100, the speed when everything is cool), `HIGH_FAN_SPEED` (0 to 100, above `FAN_SPEED`, the speed at the top of the curve), `CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION` (°C where the curve starts rising), `CPU_TEMPERATURE_THRESHOLD` (°C where the fans go to Dell's own profile, above the start), `FAN_SPEED_BIAS` (0 to 30 percentage points extra on the edge fan of one side, faded out by half way up the curve), `FAN_SPEED_BIAS_SIDE` (left = the fan 1 end, or right), `FAN_SPEED_BIAS_SPLIT` (1 to 100, the share of fans that get a bias).
 > - `[group hdd]`, `[group nvme]`, `[group gpu]`, `[group other]`, each with `enabled` (yes or no), `start` and `critical` (whole °C, start below critical). A device group raises the fans from its `start` the way the CPUs do from theirs, and sends the fans to Dell's profile at `critical`.
 >
