@@ -153,12 +153,13 @@ Dates are when the decision was made (America/Chicago).
   | --- | --- |
   | 1 | rear flex bay and the NVMe carrier above it (riser 3, slot 6) |
   | 2 | flex bay and CPU 1 |
-  | 3 | CPU 1 and the Arc (riser 2, slot 4), half under the shroud |
-  | 4 | the Arc and CPU 2, half under the shroud |
+  | 3 | CPU 1 and the Arc (riser 2, slot 4), half under the shroud (measured later : mostly CPU 1) |
+  | 4 | the Arc and CPU 2, half under the shroud (measured later : the Arc's main fan, with fan 5) |
   | 5 | CPU 2 |
   | 6 | the ConnectX-3 (riser 1, slot 3), which has no sensor |
 
   Front bays run 0 to 3 across the top row, 4 to 7 in the middle and 8 to 11 at the bottom. Empty bays have fillers. 12 and 13 are the rear flex bay.
+- **Measured the same day with `fan-test map`** (13 of 18 steps, base 35%, raised 65%): rear left (flex bay, NVMe) = fans 1 and 2; the GPU = fans 4 and 5 (−10.5 °C together), not 3 and 4 as the photo suggested; CPU 1 = fans 2 and 3; CPU 2 = fans 4 and 5; the front drives moved 2 °C or less with any set. Raising fans 1 to 3 warmed the GPU and CPU 2 by about 4 °C, which is the cost of the left bias seen that morning.
 - The shipped R730xd profile now carries this map: one `fan N` line per fan and a `bays` line in `[server]`, which shows when the profile loads. `PROFILE-GUIDE.md` and its AI prompt ask for the same lines.
 - **Proposed, not agreed yet:** fan zones, where a group or a device drives only its own fans. baddwon asked to test the idea first, which led to the fan test below.
 
