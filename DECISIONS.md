@@ -217,5 +217,6 @@ In total, tiger's two scripts carry a few dozen added lines, all of them hooks t
 ## Parked
 
 - **Fan zones (per-group fans):** a group or device drives only its own fans, for example the Arc only fans 3 and 4. Designed (see the map decision above) but waiting on fan tests to show it's worth it.
+- **Light load during a fan map** (baddwon, 2026-12-05): a little steady heat from the CPUs, GPU, memory and drives, and drives kept spun up, so idle parts and spun-down drives give the map real numbers. It can't come from the container, which only reads (no disk access, no extra privileges), so it would be a host-side companion the guide tells people to run alongside the map. Needs a design pass.
 - **NVIDIA and `drivetemp`:** see above.
 - **Offering this upstream:** open an issue on tiger's repo first to ask whether it's wanted.
