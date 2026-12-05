@@ -35,6 +35,7 @@ function setup_test_context() {
   # Extra devices (extra_devices.sh) : off, and every path it reads pointed inside the case's own
   # temporary directory, so no case reads the machine the suite runs on
   export EXTRA_DEVICES=false
+  export FAN_SPEED_BIAS=""
   export DEVICES_CONF="$TEST_TEMPORARY_DIRECTORY/config/devices.conf"
   export EXTRA_DEVICES_SYS_ROOT="$TEST_TEMPORARY_DIRECTORY/sys"
   export UNRAID_EMHTTP="$TEST_TEMPORARY_DIRECTORY/emhttp"
@@ -49,6 +50,12 @@ function setup_test_context() {
   EXTRA_DEVICES_TABLE_GROUPS=""
   EXTRA_DEVICES_TABLE_HEADING=""
   EXTRA_DEVICES_TABLE_CELLS=""
+  EXTRA_DEVICES_TABLE_CELLS_WITHOUT_BIAS=""
+  FAN_SPEED_BIAS_ENABLED=false
+  FAN_SPEED_BIAS_POINTS=()
+  FAN_SPEED_BIAS_SPEEDS=""
+  FAN_SPEED_BIAS_PREVIOUS_SPEEDS=""
+  FAN_SPEED_BIAS_REFUSED=false
   DEVICES_CONF_LOADED_MTIME=""
 
   # Values Dell_iDRAC_fan_controller.sh computes before entering its loop
