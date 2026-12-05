@@ -489,3 +489,98 @@ function test_the_bias_is_ignored_with_the_kill_switch_off() {
   assert_contains "$OUTPUT" "Fan speed bias: Ignored, it needs EXTRA_DEVICES=true"
   assert_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x00 ")" "no fan is set on its own"
 }
+
+# --- server profiles (fan-setup.sh) ----------------------------------------------------------------
+
+function run_fan_setup() {
+  PROFILES_SAVED="$TEST_TEMPORARY_DIRECTORY/config/profiles" PROFILES_SHIPPED="$REPO_ROOT/profiles" \
+    bash "$REPO_ROOT/fan-setup.sh" "$@" 2>&1
+}
+
+function test_the_shipped_profile_loads_and_prints_its_settings() {
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+
+  local -r OUTPUT=$(run_fan_setup --load-profile dell-r730xd-12lff-flexbay)
+  load_devices_conf
+
+  assert_contains "$OUTPUT" "-e FAN_SPEED_BIAS=20"
+  assert_contains "$OUTPUT" "-e EXTRA_DEVICES=true"
+  assert_contains "$OUTPUT" "fan 1 side: left"
+  assert_equals "yes 40 55" "${EXTRA_GROUP_ENABLED[hdd]} ${EXTRA_GROUP_START[hdd]} ${EXTRA_GROUP_CRITICAL[hdd]}"
+  assert_equals "yes 50 70" "${EXTRA_GROUP_ENABLED[nvme]} ${EXTRA_GROUP_START[nvme]} ${EXTRA_GROUP_CRITICAL[nvme]}"
+  assert_equals "no" "${EXTRA_GROUP_ENABLED[other]}" "a group the profile leaves out is kept as it was"
+  assert_contains "$(cat "$DEVICES_CONF")" "[device serial:S0M42EC0]" "single devices are kept"
+}
+
+function test_a_saved_profile_holds_the_settings_and_limits_but_no_serials() {
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  run_fan_setup --load-profile dell-r730xd-12lff-flexbay > /dev/null
+
+  local OUTPUT
+  OUTPUT=$(FAN_SPEED=30 FAN_SPEED_BIAS=15 run_fan_setup --save-profile mine)
+  local -r SAVED="$TEST_TEMPORARY_DIRECTORY/config/profiles/mine.conf"
+
+  assert_contains "$OUTPUT" "Saved $SAVED"
+  assert_contains "$(cat "$SAVED")" "FAN_SPEED_BIAS"
+  assert_contains "$(cat "$SAVED")" "[group hdd]"
+  assert_not_contains "$(cat "$SAVED")" "S0M42EC0"
+  assert_contains "$(run_fan_setup --profiles)" "mine"
+  # What was saved loads back
+  assert_contains "$(run_fan_setup --load-profile mine)" "-e FAN_SPEED_BIAS=15"
+}
+
+function test_a_bad_profile_changes_nothing() {
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  local -r BEFORE=$(cat "$DEVICES_CONF")
+  local -r BAD="$TEST_TEMPORARY_DIRECTORY/bad.conf"
+  printf '[settings]\nIDRAC_PASSWORD = calvin\n\n[group hdd]\nenabled = yes\nstart = 60\ncritical = 50\n' > "$BAD"
+
+  local -r OUTPUT=$(run_fan_setup --load-profile "$BAD")
+
+  assert_contains "$OUTPUT" "nothing was changed"
+  assert_contains "$OUTPUT" "IDRAC_PASSWORD is not a setting a profile may carry"
+  assert_contains "$OUTPUT" "start (60°C) must be below critical (50°C)"
+  assert_equals "$BEFORE" "$(cat "$DEVICES_CONF")"
+}
+
+# --- STATUS_PAGE -----------------------------------------------------------------------------------
+
+function test_the_status_page_shows_the_check_and_every_device() {
+  given_the_controller_runs_on_the_r730xd
+  given_the_cpu_scale
+  given_the_flex_bay_enabled
+  export STATUS_PAGE="$TEST_TEMPORARY_DIRECTORY/status/fan.html"
+  rm -rf "${STATUS_PAGE%/*}"
+  mkdir -p "${STATUS_PAGE%/*}"
+
+  run_controller > /dev/null
+  local -r PAGE=$(cat "$STATUS_PAGE" 2>/dev/null)
+
+  assert_contains "$PAGE" "<title>Fan controller</title>"
+  assert_contains "$PAGE" "User interpolated fan profile (62%)"
+  assert_contains "$PAGE" "<td>frigate</td><td>HDD</td><td>45</td><td>35</td><td>55</td><td>raising fans</td>"
+  assert_contains "$PAGE" "<td>cache</td><td>NVMe</td>" "a device that is only watched is listed too"
+  assert_contains "$PAGE" "frigate 45°C" "what drives the fans"
+  assert_equals "false" "$([ -e "$STATUS_PAGE.tmp" ] && echo true || echo false)" "the page is written whole, then moved into place"
+}
+
+function test_there_is_no_status_page_with_the_kill_switch_off() {
+  simulate_server "PowerEdge R730xd" --cpus 2 --cpu-temperatures "33 33"
+  export STATUS_PAGE="$TEST_TEMPORARY_DIRECTORY/status/fan.html"
+  rm -rf "${STATUS_PAGE%/*}"
+  mkdir -p "${STATUS_PAGE%/*}"
+
+  local -r OUTPUT=$(run_controller)
+
+  assert_contains "$OUTPUT" "Extra devices: Disabled"
+  [ -e "$STATUS_PAGE" ] && fail "nothing is written with EXTRA_DEVICES off"
+  return 0
+}
+
+function test_html_in_a_device_name_is_shown_as_text() {
+  html_escape ESCAPED '<b>"disk" & co</b>'
+  assert_equals '&lt;b&gt;&quot;disk&quot; &amp; co&lt;/b&gt;' "$ESCAPED"
+}

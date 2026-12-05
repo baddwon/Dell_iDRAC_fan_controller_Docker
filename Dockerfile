@@ -73,6 +73,8 @@ ADD Dell_iDRAC_fan_controller.sh /app/Dell_iDRAC_fan_controller.sh
 ADD supervisor.sh /app/supervisor.sh
 ADD extra_devices.sh /app/extra_devices.sh
 ADD fan-setup.sh /app/fan-setup.sh
+ADD profiles /app/profiles
+ADD PROFILE-GUIDE.md /app/PROFILE-GUIDE.md
 
 RUN chmod 0755 /app/functions.sh /app/healthcheck.sh /app/Dell_iDRAC_fan_controller.sh /app/supervisor.sh /app/fan-setup.sh \
  && ln -s /app/fan-setup.sh /usr/local/bin/fan-setup
