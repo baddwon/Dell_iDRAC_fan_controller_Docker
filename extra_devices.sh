@@ -451,10 +451,13 @@ function refresh_extra_devices() {
   local ID ENABLED START CRITICAL TEMPERATURE PLACED GROUP
   local -r CPU_START="$CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" CPU_CRITICAL="$CPU_TEMPERATURE_THRESHOLD"
   local -A TABLE_HOTTEST=() TABLE_HOTTEST_NAME=() TABLE_IDLE=()
+  EXTRA_DEVICES_STATUS_ROWS=()
   for ID in "${EXTRA_DEVICE_IDS[@]}"; do
     IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
     [ "$ENABLED" == yes ] || [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ] || continue
     TEMPERATURE=$(read_extra_device_temperature "$ID")
+    # For STATUS_PAGE : every device this loop looks at, as "name|group|temperature|enabled|start|critical"
+    EXTRA_DEVICES_STATUS_ROWS+=("${EXTRA_DEVICE_NAME[$ID]}|${EXTRA_DEVICE_GROUP[$ID]}|$TEMPERATURE|$ENABLED|$START|$CRITICAL")
     # The table shows every present device, enabled or not : it is a temperature column like Inlet
     GROUP="${EXTRA_DEVICE_GROUP[$ID]}"
     if [ "$TEMPERATURE" == idle ]; then
@@ -788,4 +791,108 @@ function apply_fan_speed_bias() {
       return 1
     fi
   done
+}
+
+# --- status page ----------------------------------------------------------------------------------
+# STATUS_PAGE : a file this container rewrites every check with the same information as the log, as a
+# web page that reloads itself. The container serves nothing : map the file's folder into a web server
+# you already run (SWAG, nginx...). Empty : no page. Only with EXTRA_DEVICES=true
+STATUS_PAGE="${STATUS_PAGE:-}"
+STATUS_PAGE_ROWS=()
+readonly STATUS_PAGE_HISTORY=20
+EXTRA_DEVICES_STATUS_ROWS=()
+
+# Usage : html_escape VARIABLE "text" : sets VARIABLE to the text, safe to put in the page. No command
+# substitution, so the page's many cells never put two in one statement (see issue #188, functions.sh)
+function html_escape() {
+  local TEXT="$2"
+  # The replacements are quoted : bash 5.2 reads a bare "&" in one as the matched text
+  TEXT=${TEXT//&/"&amp;"}
+  TEXT=${TEXT//</"&lt;"}
+  TEXT=${TEXT//>/"&gt;"}
+  TEXT=${TEXT//\"/"&quot;"}
+  printf -v "$1" '%s' "$TEXT"
+}
+
+# Usage : write_status_page "$INLET" "$CPUS (; separated)" "$EXHAUST" "$FAN_CONTROL_PROFILE" "$COMMENT"
+function write_status_page() {
+  [ -n "$STATUS_PAGE" ] && is_extra_devices_enabled || return 0
+  local INLET PROFILE COMMENT EXHAUST
+  html_escape INLET "$1"
+  html_escape EXHAUST "$3"
+  html_escape PROFILE "$4"
+  html_escape COMMENT "${5# }"
+  local -r CPUS="$2"
+  local NOW TIME INTERVAL
+  printf -v NOW '%(%s)T' -1
+  printf -v TIME '%(%Y-%m-%d %H:%M:%S)T' -1
+  INTERVAL=$(convert_duration_to_seconds "${CHECK_INTERVAL:-30}" 2>/dev/null)
+  [[ "$INTERVAL" =~ ^[0-9]+$ ]] && (( INTERVAL > 0 )) || INTERVAL=30
+  local CPU CPU_CELLS="" CPU_LIST="" I=1
+  for CPU in ${CPUS//;/ }; do
+    html_escape CPU "$CPU"
+    CPU_CELLS+="<div class=card><span>CPU $I</span><b>$CPU°C</b></div>"
+    CPU_LIST+="${CPU_LIST:+ / }$CPU"
+    I=$((I + 1))
+  done
+  local FANS_TEXT="every fan the same"
+  $FAN_SPEED_BIAS_ENABLED && [ -n "$FAN_SPEED_BIAS_SPEEDS" ] && FANS_TEXT="${FAN_SPEED_BIAS_SPEEDS// //}%"
+  local DRIVING
+  html_escape DRIVING "${EXTRA_DEVICES_HOTTEST_NAME:-the CPUs}"
+  # The newest row first, the oldest dropped past STATUS_PAGE_HISTORY
+  local ROW
+  ROW="<tr><td>$TIME</td><td>$INLET</td><td>$CPU_LIST</td><td>$EXHAUST</td><td>$PROFILE</td><td>$FANS_TEXT</td><td>$COMMENT</td></tr>"
+  STATUS_PAGE_ROWS=("$ROW" "${STATUS_PAGE_ROWS[@]:0:$((STATUS_PAGE_HISTORY - 1))}")
+  local RECENT_ROWS=""
+  for ROW in "${STATUS_PAGE_ROWS[@]}"; do RECENT_ROWS+="$ROW"$'\n'; done
+  local DEVICE_ROWS="" NAME GROUP TEMPERATURE ENABLED START CRITICAL STATE
+  for ROW in "${EXTRA_DEVICES_STATUS_ROWS[@]}"; do
+    IFS='|' read -r NAME GROUP TEMPERATURE ENABLED START CRITICAL <<< "$ROW"
+    html_escape NAME "$NAME"
+    html_escape START "$START"
+    html_escape CRITICAL "$CRITICAL"
+    STATE="ok"
+    if [ "$TEMPERATURE" == idle ]; then STATE="spun down"; TEMPERATURE="-"
+    elif ! [[ "$TEMPERATURE" =~ ^[0-9]+$ ]]; then STATE="not read"; TEMPERATURE="-"
+    elif [ "$ENABLED" != yes ]; then STATE="watched only"
+    elif [[ "$CRITICAL" =~ ^[0-9]+$ ]] && (( TEMPERATURE >= CRITICAL )); then STATE="critical"
+    elif [[ "$START" =~ ^[0-9]+$ ]] && (( TEMPERATURE > START )); then STATE="raising fans"
+    fi
+    case "$GROUP" in hdd) GROUP=HDD ;; nvme) GROUP=NVMe ;; gpu) GROUP=GPU ;; *) GROUP=Other ;; esac
+    DEVICE_ROWS+="<tr class=\"${STATE// /-}\"><td>$NAME</td><td>$GROUP</td><td>$TEMPERATURE</td><td>$START</td><td>$CRITICAL</td><td>$STATE</td></tr>"$'\n'
+  done
+  local -r TEMPORARY="$STATUS_PAGE.tmp"
+  cat > "$TEMPORARY" 2>/dev/null <<HTML || { print_error "Could not write STATUS_PAGE $STATUS_PAGE"; STATUS_PAGE=""; return 1; }
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="$INTERVAL"><title>Fan controller</title>
+<style>
+:root{--bg:#f6f7f9;--fg:#1d232b;--muted:#5f6b7a;--card:#fff;--line:#dde2e8;--warn:#b26a00;--bad:#c62828;--good:#2e7d32}
+@media (prefers-color-scheme:dark){:root{--bg:#14181d;--fg:#e6e9ed;--muted:#9aa5b1;--card:#1d232b;--line:#2c343e;--warn:#f0a43a;--bad:#ef5350;--good:#66bb6a}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:20px 0 8px}.muted{color:var(--muted)}
+.cards{display:flex;flex-wrap:wrap;gap:8px}.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;min-width:110px}
+.card span{display:block;color:var(--muted);font-size:12px}.card b{font-size:18px;font-variant-numeric:tabular-nums}
+.wrap{overflow-x:auto}table{border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:8px;width:100%}
+th,td{padding:5px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}th{color:var(--muted);font-weight:600}
+tr.raising-fans td:last-child{color:var(--warn)}tr.critical td:last-child,tr.not-read td:last-child{color:var(--bad);font-weight:600}tr.ok td:last-child{color:var(--good)}
+#stale{display:none;background:var(--bad);color:#fff;padding:8px 12px;border-radius:8px;margin-bottom:12px}
+</style></head><body>
+<div id="stale">This page has not been updated for a while: is the fan controller still running?</div>
+<h1>Fan controller</h1><div class="muted">Updated $TIME, every ${INTERVAL}s</div>
+<h2>Now</h2><div class="cards">
+<div class=card><span>Fan profile</span><b>$PROFILE</b></div>
+<div class=card><span>Fans</span><b>$FANS_TEXT</b></div>
+<div class=card><span>Driving the fans</span><b>$DRIVING</b></div>
+<div class=card><span>Inlet</span><b>$INLET°C</b></div>
+$CPU_CELLS<div class=card><span>Exhaust</span><b>$EXHAUST°C</b></div>
+</div>
+<h2>Devices</h2><div class="wrap"><table><tr><th>Device</th><th>Group</th><th>°C</th><th>Start</th><th>Critical</th><th>State</th></tr>
+$DEVICE_ROWS</table></div>
+<h2>Recent checks</h2><div class="wrap"><table><tr><th>Time</th><th>Inlet</th><th>CPUs</th><th>Exhaust</th><th>Profile</th><th>Fans</th><th>Comment</th></tr>
+$RECENT_ROWS</table></div>
+<script>if(Date.now()/1000-$NOW>3*$INTERVAL+30)document.getElementById("stale").style.display="block"</script>
+</body></html>
+HTML
+  mv -f "$TEMPORARY" "$STATUS_PAGE" 2>/dev/null || { print_error "Could not write STATUS_PAGE $STATUS_PAGE"; STATUS_PAGE=""; return 1; }
 }

@@ -323,6 +323,7 @@ Every parameter has a default value except `IDRAC_USERNAME` and `IDRAC_PASSWORD`
 - `FAN_SPEED_BIAS` parameter runs the fans at one end of the chassis faster while the server is cool, by this many percentage points at the edge fan, from 0 to 30. Only with `EXTRA_DEVICES=true`. See [Fan speed bias](#fan-speed-bias). **Default** value is empty: every fan runs at the same speed.
 - `FAN_SPEED_BIAS_SIDE` parameter is the end that gets the bias: `left` (the fan 1 end) or `right`. **Default** value is `left`.
 - `FAN_SPEED_BIAS_SPLIT` parameter is the share of the fans that get a bias, in percent, from 1 to 100. **Default** value is `50`.
+- `STATUS_PAGE` parameter is a file path inside the container where a status web page is written every check, e.g. `/status/fan.html`. Only with `EXTRA_DEVICES=true`. See [Status page](#status-page). **Default** value is empty: no page.
 - `MONITORING_ONLY_MODE` parameter is a boolean that allows to run the container in a read-only, monitoring-only mode: temperatures are still read and logged at each `CHECK_INTERVAL`, but no fan control profile (neither the user-defined one nor Dell's default) and no third-party PCIe card cooling response change is ever sent to the server. Useful to observe temperatures and validate your `FAN_SPEED`/`CPU_TEMPERATURE_THRESHOLD` values before letting the container actually take control of the fans. **Default** value is false.
 
 The boolean parameters above accept **only the lowercase literals `true` and `false`**, and the container refuses to start on anything else — `True`, `TRUE`, `1`, `on` and `yes` included. This is not pickiness: these parameters are dispatched by running their value, so those spellings used to be taken as `false` without a word. `MONITORING_ONLY_MODE=True` would take control of the fans on a server you had explicitly asked the container to leave alone, while logging "Monitoring only mode: Disabled".
@@ -403,6 +404,22 @@ Every fan normally runs at the speed the curve picks. A fan speed bias lets the 
 - No fan is ever set below the curve. Dell's default profile and the missing-device boost are unchanged.
 - The table gains a "Fans %" column with the speed each fan was given. If the iDRAC refuses to set a fan on its own, the bias switches itself off and every fan follows the curve.
 
+### Status page
+
+For a view of the fans without reading logs, set `STATUS_PAGE` and the controller rewrites one HTML file every check: the fan profile and speed, each fan's speed with the bias, what is driving the fans, inlet, CPU and exhaust temperatures, every device with its temperature, start, critical and state, and the last 20 checks. The page reloads itself and turns red if it stops being updated.
+
+The container doesn't serve it. Map a folder into the container and point a web server you already run at the same folder, for example with SWAG:
+
+```
+-e STATUS_PAGE=/status/fan.html -v /mnt/user/appdata/swag/www/fan:/status
+```
+
+Then open `https://<your SWAG site>/fan/fan.html`. You can also open the file straight from the share in a browser.
+
+### Server profiles
+
+A profile is a shareable file with a tested setup for one kind of server: the curve, the bias and the group limits, with notes on what was tested. One comes with the image (`dell-r730xd-12lff-flexbay`). Save yours with `fan-setup --save-profile`, load one with `fan-setup --load-profile`. [PROFILE-GUIDE.md](PROFILE-GUIDE.md) explains the format, how to find which fans cool what, and has a prompt you can paste into an AI assistant to have it write a profile for your server.
+
 ### Commands
 
 | Command | What it does |
@@ -410,6 +427,9 @@ Every fan normally runs at the speed the curve picks. A fan speed bias lets the 
 | `docker exec -it <container> fan-setup` | Interactive setup: y/n per group |
 | `docker exec <container> fan-setup --list` | Show every device found, with its temperature and limits |
 | `docker exec <container> fan-setup --rescan` | Add new devices to `devices.conf`. Missing ones are marked, never deleted, and your edits are kept |
+| `docker exec <container> fan-setup --profiles` | List the server profiles you saved and the ones in the image |
+| `docker exec <container> fan-setup --save-profile <name>` | Save your setup as a profile in `/config/profiles/` |
+| `docker exec <container> fan-setup --load-profile <name>` | Apply a profile's group limits and print its container settings |
 
 <p align="right">(<a href="#top">back to top</a>)</p>
 

@@ -35,7 +35,7 @@ function setup_test_context() {
   # Extra devices (extra_devices.sh) : off, and every path it reads pointed inside the case's own
   # temporary directory, so no case reads the machine the suite runs on
   export EXTRA_DEVICES=false
-  export FAN_SPEED_BIAS="" FAN_SPEED_BIAS_SIDE="left" FAN_SPEED_BIAS_SPLIT="50"
+  export FAN_SPEED_BIAS="" FAN_SPEED_BIAS_SIDE="left" FAN_SPEED_BIAS_SPLIT="50" STATUS_PAGE=""
   unset MOCK_IPMITOOL_SDR_FAN_OUTPUT
   export DEVICES_CONF="$TEST_TEMPORARY_DIRECTORY/config/devices.conf"
   export EXTRA_DEVICES_SYS_ROOT="$TEST_TEMPORARY_DIRECTORY/sys"
@@ -57,6 +57,8 @@ function setup_test_context() {
   FAN_SPEED_BIAS_SPEEDS=""
   FAN_SPEED_BIAS_PREVIOUS_SPEEDS=""
   FAN_SPEED_BIAS_REFUSED=false
+  STATUS_PAGE_ROWS=()
+  EXTRA_DEVICES_STATUS_ROWS=()
   DEVICES_CONF_LOADED_MTIME=""
 
   # Values Dell_iDRAC_fan_controller.sh computes before entering its loop
