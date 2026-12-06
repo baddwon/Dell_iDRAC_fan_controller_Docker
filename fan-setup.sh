@@ -28,19 +28,19 @@ APP_DIRECTORY="${APP_DIRECTORY%/*}"
 source "$APP_DIRECTORY/extra_devices.sh"
 
 function print_discovered_devices() {
-  printf "  %-34s %-6s %-22s %-24s %8s %9s\n" "ID" "GROUP" "NAME" "MODEL" "NOW" "PUBLISHED"
-  local ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE
-  while IFS='|' read -r ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE; do
+  printf "  %-34s %-6s %-22s %-24s %8s %9s %4s\n" "ID" "GROUP" "NAME" "MODEL" "NOW" "PUBLISHED" "BAY"
+  local ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY
+  while IFS='|' read -r ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY; do
     [ -n "$ID" ] || continue
     [[ "$TEMPERATURE" =~ ^[0-9]+$ ]] && TEMPERATURE="${TEMPERATURE}°C"
-    printf "  %-34s %-6s %-22s %-24s %8s %9s\n" "$ID" "$GROUP" "${NAME:0:22}" "${MODEL:0:24}" "${TEMPERATURE:--}" "${CRITICAL:+${CRITICAL}°C}"
+    printf "  %-34s %-6s %-22s %-24s %8s %9s %4s\n" "$ID" "$GROUP" "${NAME:0:22}" "${MODEL:0:24}" "${TEMPERATURE:--}" "${CRITICAL:+${CRITICAL}°C}" "${BAY:--}"
   done <<< "$(discover_extra_devices)"
 }
 
 # --- server profiles ------------------------------------------------------------------------------
 # A profile is one server's tested setup in a file anyone can share : what the server is, the settings
-# that go in the container template, and the group limits that go in devices.conf. It never holds a
-# serial number or anything else that belongs to one machine. See PROFILE-GUIDE.md
+# that go in the container template, and the group limits and fan zones that go in devices.conf. It
+# never holds a serial number or anything else that belongs to one machine. See PROFILE-GUIDE.md
 PROFILES_SHIPPED="${PROFILES_SHIPPED:-$APP_DIRECTORY/profiles}"
 PROFILES_SAVED="${PROFILES_SAVED:-${DEVICES_CONF%/*}/profiles}"
 # The container settings a profile may carry : the curve and the bias, nothing about the iDRAC or the host
@@ -123,6 +123,11 @@ function save_profile() {
       echo "start    = ${EXTRA_GROUP_START[$GROUP]}"
       echo "critical = ${EXTRA_GROUP_CRITICAL[$GROUP]}"
     done
+    if (( ${#EXTRA_ZONE_NAMES[@]} > 0 )); then
+      echo ""
+      echo "# Fan zones : device names are this server's own, bays and CPUs fit any server of the same layout"
+      write_fan_zones_section | sed -n '/^\[zone /,$p'
+    fi
   } > "$FILE" || return 1
   echo "Saved $FILE"
   echo "Fill in layout, fans, fan 1 side and notes so others can tell whether it fits their server."
@@ -136,8 +141,10 @@ function load_profile() {
     return 1
   fi
   load_devices_conf || { echo "No $DEVICES_CONF yet : run fan-setup first, then load the profile"; return 1; }
-  local SECTION KEY VALUE GROUP ERRORS="" SETTINGS="" NOTES=""
+  local SECTION KEY VALUE GROUP ZONE N ERRORS="" SETTINGS="" NOTES=""
   declare -A PROFILE_START=() PROFILE_CRITICAL=() PROFILE_ENABLED=()
+  declare -a PROFILE_ZONES=()
+  declare -A PROFILE_ZONE_FANS=() PROFILE_ZONE_BAYS=() PROFILE_ZONE_DEVICES=() PROFILE_ZONE_CPUS=() PROFILE_ZONE_BIAS=()
   while IFS='|' read -r SECTION KEY VALUE; do
     case "$SECTION" in
       server)
@@ -163,9 +170,30 @@ function load_profile() {
           *) ERRORS+="  [$SECTION] $KEY is not a group setting (enabled, start, critical)"$'\n' ;;
         esac
         ;;
-      *) ERRORS+="  [$SECTION] is not a profile section (server, settings, group <name>)"$'\n' ;;
+      "zone "*)
+        ZONE=$(trimmed "${SECTION#zone }")
+        [[ " ${PROFILE_ZONES[*]} " == *" $ZONE "* ]] || PROFILE_ZONES+=("$ZONE")
+        case "$KEY" in
+          fans|bays|cpus)
+            for N in $(zone_numbers "$VALUE"); do
+              [[ "$N" =~ ^[0-9]+$ ]] || ERRORS+="  [$SECTION] $KEY must be numbers or ranges, e.g. 1 2 or 1-2 (not ${N#bad:})"$'\n'
+            done
+            case "$KEY" in fans) PROFILE_ZONE_FANS[$ZONE]=$VALUE ;; bays) PROFILE_ZONE_BAYS[$ZONE]=$VALUE ;; cpus) PROFILE_ZONE_CPUS[$ZONE]=$VALUE ;; esac
+            ;;
+          devices) PROFILE_ZONE_DEVICES[$ZONE]=$VALUE ;;
+          bias)
+            if [[ "$VALUE" =~ ^[0-9]+$ ]] && (( 10#$VALUE <= MAXIMUM_FAN_SPEED_BIAS )); then PROFILE_ZONE_BIAS[$ZONE]=$VALUE
+            else ERRORS+="  [$SECTION] bias must be 0 to $MAXIMUM_FAN_SPEED_BIAS"$'\n'; fi
+            ;;
+          *) ERRORS+="  [$SECTION] $KEY is not a zone setting (fans, bays, devices, cpus, bias)"$'\n' ;;
+        esac
+        ;;
+      *) ERRORS+="  [$SECTION] is not a profile section (server, settings, group <name>, zone <name>)"$'\n' ;;
     esac
   done <<< "$(read_profile "$FILE")"
+  for ZONE in "${PROFILE_ZONES[@]}"; do
+    [ -n "${PROFILE_ZONE_FANS[$ZONE]:-}" ] || ERRORS+="  [zone $ZONE] has no fans line"$'\n'
+  done
   for GROUP in "${!PROFILE_START[@]}" "${!PROFILE_CRITICAL[@]}"; do
     local S=${PROFILE_START[$GROUP]:-${EXTRA_GROUP_START[$GROUP]:-0}} C=${PROFILE_CRITICAL[$GROUP]:-${EXTRA_GROUP_CRITICAL[$GROUP]:-0}}
     (( S < C )) || ERRORS+="  [group $GROUP] start ($S°C) must be below critical ($C°C)"$'\n'
@@ -177,6 +205,18 @@ function load_profile() {
   for GROUP in "${!PROFILE_START[@]}"; do EXTRA_GROUP_START[$GROUP]=${PROFILE_START[$GROUP]}; done
   for GROUP in "${!PROFILE_CRITICAL[@]}"; do EXTRA_GROUP_CRITICAL[$GROUP]=${PROFILE_CRITICAL[$GROUP]}; done
   for GROUP in "${!PROFILE_ENABLED[@]}"; do EXTRA_GROUP_ENABLED[$GROUP]=${PROFILE_ENABLED[$GROUP]}; done
+  # A profile with zones replaces the zones in devices.conf ; one without leaves them as they are
+  if (( ${#PROFILE_ZONES[@]} > 0 )); then
+    EXTRA_ZONE_NAMES=("${PROFILE_ZONES[@]}")
+    EXTRA_ZONE_FANS=(); EXTRA_ZONE_BAYS=(); EXTRA_ZONE_DEVICES=(); EXTRA_ZONE_CPUS=(); EXTRA_ZONE_BIAS=()
+    for ZONE in "${PROFILE_ZONES[@]}"; do
+      EXTRA_ZONE_FANS[$ZONE]=${PROFILE_ZONE_FANS[$ZONE]}
+      [ -n "${PROFILE_ZONE_BAYS[$ZONE]:-}" ] && EXTRA_ZONE_BAYS[$ZONE]=${PROFILE_ZONE_BAYS[$ZONE]}
+      [ -n "${PROFILE_ZONE_DEVICES[$ZONE]:-}" ] && EXTRA_ZONE_DEVICES[$ZONE]=${PROFILE_ZONE_DEVICES[$ZONE]}
+      [ -n "${PROFILE_ZONE_CPUS[$ZONE]:-}" ] && EXTRA_ZONE_CPUS[$ZONE]=${PROFILE_ZONE_CPUS[$ZONE]}
+      [ -n "${PROFILE_ZONE_BIAS[$ZONE]:-}" ] && EXTRA_ZONE_BIAS[$ZONE]=${PROFILE_ZONE_BIAS[$ZONE]}
+    done
+  fi
   write_devices_conf
   echo "Loaded $FILE"
   [ -n "$NOTES" ] && printf "%s" "$NOTES"
@@ -186,7 +226,12 @@ function load_profile() {
   if [ -n "$THIS_MODEL" ] && [ -n "$PROFILE_MODEL" ] && [ "$THIS_MODEL" != "$PROFILE_MODEL" ]; then
     echo "Note: this profile was made on a $PROFILE_MODEL, this server is a $THIS_MODEL."
   fi
-  echo "Group limits written to $DEVICES_CONF : the controller uses them on its next check."
+  if (( ${#PROFILE_ZONES[@]} > 0 )); then
+    echo "Group limits and ${#PROFILE_ZONES[@]} fan zones (${PROFILE_ZONES[*]}) written to $DEVICES_CONF : the controller uses them on its next check."
+    echo "Check the zones' device names against yours with: fan-setup --list"
+  else
+    echo "Group limits written to $DEVICES_CONF : the controller uses them on its next check."
+  fi
   if [ -n "$SETTINGS" ]; then
     echo "Set these in your container template (they can't be changed from inside the container), then recreate it:"
     printf "  -e EXTRA_DEVICES=true\n%s" "$SETTINGS"

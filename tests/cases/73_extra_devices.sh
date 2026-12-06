@@ -50,6 +50,19 @@ function make_block() {
   printf '\x00\x80\x00\x14      %s' "$2" > "$EXTRA_DEVICES_SYS_ROOT/block/$1/device/vpd_pg80"
 }
 
+# Usage : put_in_bay sdX $BAY : the drive moved behind a SAS controller that numbers its bays, as the
+# R730xd's HBA330 does without a backplane enclosure
+function put_in_bay() {
+  local -r BLOCK="$EXTRA_DEVICES_SYS_ROOT/block/$1"
+  local -r END_DEVICE="end_device-0:$2"
+  local -r DEVICE="$EXTRA_DEVICES_SYS_ROOT/devices/pci0000:00/0000:03:00.0/host0/port-0:$2/$END_DEVICE/target0:0:$2/0:0:$2:0"
+  mkdir -p "$DEVICE" "$EXTRA_DEVICES_SYS_ROOT/class/sas_device/$END_DEVICE"
+  mv "$BLOCK/device/vpd_pg80" "$DEVICE/"
+  rm -rf "$BLOCK/device"
+  ln -s "$DEVICE" "$BLOCK/device"
+  echo "$2" > "$EXTRA_DEVICES_SYS_ROOT/class/sas_device/$END_DEVICE/bay_identifier"
+}
+
 # Usage : given_unraid_disks "name|id|temp"...
 function given_unraid_disks() {
   mkdir -p "$UNRAID_EMHTTP/smart"
@@ -377,21 +390,23 @@ function test_the_controller_is_unchanged_with_the_kill_switch_off() {
 
 function test_the_bias_is_full_at_fan_speed_and_gone_half_way_up_the_curve() {
   DECIMAL_FAN_SPEED=30 DECIMAL_HIGH_FAN_SPEED=75 LINE_INTERPOLATION_ENABLED=true
+  EXTRA_DEVICES_NUMBER_OF_FANS=6 FAN_SPEED_BIAS_ENABLED=true
   FAN_SPEED_BIAS_POINTS=(20 15 10 0 0 0)
 
-  compute_fan_speed_bias 30
-  assert_equals "50 45 40 30 30 30" "$FAN_SPEED_BIAS_SPEEDS" "full bias at FAN_SPEED"
-  compute_fan_speed_bias 41
-  assert_equals "51 49 46 41 41 41" "$FAN_SPEED_BIAS_SPEEDS" "about half the bias a quarter of the way up"
-  compute_fan_speed_bias 53
-  assert_equals "53 53 53 53 53 53" "$FAN_SPEED_BIAS_SPEEDS" "every fan at one speed past half way"
+  compute_per_fan_speeds 30
+  assert_equals "50 45 40 30 30 30" "$EXTRA_DEVICES_FAN_SPEEDS" "full bias at FAN_SPEED"
+  compute_per_fan_speeds 41
+  assert_equals "51 49 46 41 41 41" "$EXTRA_DEVICES_FAN_SPEEDS" "about half the bias a quarter of the way up"
+  compute_per_fan_speeds 53
+  assert_equals "53 53 53 53 53 53" "$EXTRA_DEVICES_FAN_SPEEDS" "every fan at one speed past half way"
 }
 
 function test_the_bias_never_takes_a_fan_past_100() {
   DECIMAL_FAN_SPEED=90 LINE_INTERPOLATION_ENABLED=false
+  EXTRA_DEVICES_NUMBER_OF_FANS=2 FAN_SPEED_BIAS_ENABLED=true
   FAN_SPEED_BIAS_POINTS=(20 0)
-  compute_fan_speed_bias 90
-  assert_equals "100 90" "$FAN_SPEED_BIAS_SPEEDS"
+  compute_per_fan_speeds 90
+  assert_equals "100 90" "$EXTRA_DEVICES_FAN_SPEEDS"
 }
 
 function given_six_fans() {
@@ -504,8 +519,12 @@ function test_the_shipped_profile_loads_and_prints_its_settings() {
   local -r OUTPUT=$(run_fan_setup --load-profile dell-r730xd-12lff-flexbay)
   load_devices_conf
 
-  assert_contains "$OUTPUT" "-e FAN_SPEED_BIAS=20"
+  assert_contains "$OUTPUT" "-e FAN_SPEED_BIAS=0" "the zones replace the side bias"
   assert_contains "$OUTPUT" "-e EXTRA_DEVICES=true"
+  assert_contains "$OUTPUT" "7 fan zones (rear-left right-middle cpu1"
+  assert_equals "1 2|12 13|cache cache2|10" "${EXTRA_ZONE_FANS[rear-left]}|${EXTRA_ZONE_BAYS[rear-left]}|${EXTRA_ZONE_DEVICES[rear-left]}|${EXTRA_ZONE_BIAS[rear-left]}"
+  assert_equals "4 5|i915|2" "${EXTRA_ZONE_FANS[right-middle]}|${EXTRA_ZONE_DEVICES[right-middle]}|${EXTRA_ZONE_CPUS[right-middle]}"
+  assert_equals "3 4 5" "${EXTRA_ZONE_BAYS[front-middle-left]}" "the front columns count down"
   assert_contains "$OUTPUT" "fan 1 side: left"
   assert_equals "yes 40 55" "${EXTRA_GROUP_ENABLED[hdd]} ${EXTRA_GROUP_START[hdd]} ${EXTRA_GROUP_CRITICAL[hdd]}"
   assert_equals "yes 50 70" "${EXTRA_GROUP_ENABLED[nvme]} ${EXTRA_GROUP_START[nvme]} ${EXTRA_GROUP_CRITICAL[nvme]}"
@@ -788,4 +807,185 @@ function test_a_fan_map_stops_half_way_to_critical() {
 
   assert_contains "$OUTPUT" "Stopped early : frigate at 45°C, half way from its start to its critical"
   assert_equals "no" "$FAN_TEST_ENABLED" "the test switch is left off"
+}
+
+# --- fan zones ------------------------------------------------------------------------------------
+
+# Usage : given_zones "[zone a]" "fans = 1 2" ... : appended to DEVICES_CONF, then loaded
+function given_zones() {
+  mkdir -p "${DEVICES_CONF%/*}"
+  local LINE
+  for LINE in "$@"; do echo "$LINE" >> "$DEVICES_CONF"; done
+  load_devices_conf
+}
+
+# The flex bay drives in bays 12 and 13, the hdd group enabled (35 -> 55°C), six fans, the R730xd curve
+function given_the_flex_bay_in_its_bays() {
+  export EXTRA_DEVICES=true
+  given_the_r730xd
+  put_in_bay sdl 12
+  put_in_bay sdm 13
+  given_the_flex_bay_enabled
+}
+
+function given_six_fans_on_the_curve() {
+  given_the_cpu_scale
+  EXTRA_DEVICES_NUMBER_OF_FANS=6 LINE_INTERPOLATION_ENABLED=true PER_FAN_SPEEDS_REFUSED=false
+  DECIMAL_FAN_SPEED=50 DECIMAL_HIGH_FAN_SPEED=75
+  DETECTED_CPU_TEMPERATURES=(33 33)
+}
+
+function test_discovery_reads_the_bay_from_the_sas_controller() {
+  given_the_r730xd
+  put_in_bay sdm 13
+  local -r FOUND=$(discover_extra_devices)
+  assert_contains "$FOUND" "serial:S0M42EC0|hdd|frigate|ST600MM0006|unraid|60||45|13"
+  assert_contains "$FOUND" "serial:S0M045B5|hdd|frigate2|ST600MM0006|unraid|60||41|" "a drive with no bay reported has none"
+  rescan_extra_devices > /dev/null
+  assert_contains "$(cat "$DEVICES_CONF")" "bay                 = 13"
+}
+
+function test_zones_survive_a_rescan_and_a_test() {
+  given_the_flex_bay_in_its_bays
+  given_zones "[zone rear-left]" "fans = 1 2" "bays = 12 13" "devices = cache" "bias = 10"
+  rescan_extra_devices > /dev/null
+  load_devices_conf
+  assert_equals "rear-left|1 2|12 13|cache|10" "${EXTRA_ZONE_NAMES[*]}|${EXTRA_ZONE_FANS[rear-left]}|${EXTRA_ZONE_BAYS[rear-left]}|${EXTRA_ZONE_DEVICES[rear-left]}|${EXTRA_ZONE_BIAS[rear-left]}"
+}
+
+function test_a_zone_holds_its_bays_devices_and_cpus() {
+  given_the_flex_bay_in_its_bays
+  given_six_fans_on_the_curve
+  given_zones "[zone rear-left]" "fans = 1-2" "bays = 12 13" "devices = cache i915" "[zone right]" "fans = 4,5" "cpus = 2"
+
+  resolve_fan_zones
+
+  assert_equals "true" "$FAN_ZONES_ACTIVE"
+  assert_equals "1 2" "${FAN_ZONE_FANS_OF[rear-left]}" "a range of fans"
+  assert_equals "rear-left" "${EXTRA_DEVICE_ZONES[serial:S0M42EC0]}" "frigate, by its bay"
+  assert_equals "rear-left" "${EXTRA_DEVICE_ZONES[serial:PHLJ253000192P0BGN]}" "cache, by its name"
+  assert_equals "rear-left" "${EXTRA_DEVICE_ZONES[pci:0000:84:00.0]}" "a card, by its name without the address"
+  assert_equals "" "${EXTRA_DEVICE_ZONES[serial:ZTN04YY4]:-}" "parity is in no zone"
+  assert_equals "right" "${CPU_ZONES[2]}"
+}
+
+function test_what_is_wrong_in_a_zone_is_left_out_and_said() {
+  given_the_flex_bay_in_its_bays
+  given_six_fans_on_the_curve
+  given_zones "[zone a]" "fans = 2 9" "devices = nothere" "[zone b]" "fans = 7" "bays = 12" "[zone c]" "fans = 3" "bias = 45"
+
+  resolve_fan_zones
+
+  assert_equals "2" "${FAN_ZONE_FANS_OF[a]}"
+  assert_contains "$FAN_ZONE_PROBLEMS_TEXT" "a has no fan 9"
+  assert_contains "$FAN_ZONE_PROBLEMS_TEXT" "a names no device nothere"
+  assert_contains "$FAN_ZONE_PROBLEMS_TEXT" "b has no fans this server has, its members drive every fan"
+  assert_equals "" "${EXTRA_DEVICE_ZONES[serial:S0M045B5]:-}" "frigate2's zone has no fan, so it drives every fan"
+  assert_contains "$FAN_ZONE_PROBLEMS_TEXT" "c bias must be 0 to 30"
+}
+
+function test_zones_are_off_without_single_fan_control_or_a_curve() {
+  given_the_flex_bay_in_its_bays
+  given_six_fans_on_the_curve
+  given_zones "[zone rear-left]" "fans = 1 2" "bays = 12 13"
+  PER_FAN_SPEEDS_REFUSED=true
+  resolve_fan_zones
+  assert_equals "false" "$FAN_ZONES_ACTIVE" "the iDRAC refused a single fan"
+  PER_FAN_SPEEDS_REFUSED=false LINE_INTERPOLATION_ENABLED=false
+  resolve_fan_zones
+  assert_equals "false" "$FAN_ZONES_ACTIVE" "no curve"
+  LINE_INTERPOLATION_ENABLED=true EXTRA_DEVICES_NUMBER_OF_FANS=0
+  resolve_fan_zones
+  assert_equals "false" "$FAN_ZONES_ACTIVE" "no fans"
+}
+
+function test_a_hot_zone_raises_its_own_fans_only() {
+  given_the_flex_bay_in_its_bays
+  given_six_fans_on_the_curve
+  given_zones "[zone rear-left]" "fans = 1 2" "bays = 12 13"
+
+  refresh_extra_devices
+  compute_temperature_for_the_fan_curve 33
+  compute_per_fan_speeds "$(compute_interpolated_fan_speed "$TEMPERATURE_FOR_THE_FAN_CURVE")"
+
+  # frigate at 45°C, half way from 35 to 55, counts as 55°C : 62% on the 40 -> 70°C, 50 -> 75% curve
+  assert_equals "33" "$TEMPERATURE_FOR_THE_FAN_CURVE" "the flex bay no longer drives every fan"
+  assert_equals "62 62 50 50 50 50" "$EXTRA_DEVICES_FAN_SPEEDS"
+  assert_equals "frigate 45°C drives rear-left (fans 1 2)" "$FAN_ZONES_DRIVING"
+}
+
+function test_a_cpu_in_a_zone_drives_its_fans_and_the_rest_follow_the_others() {
+  given_the_flex_bay_in_its_bays
+  given_six_fans_on_the_curve
+  given_zones "[zone cpu2]" "fans = 4 5" "cpus = 2"
+  DETECTED_CPU_TEMPERATURES=(41 64)
+
+  refresh_extra_devices
+  compute_temperature_for_the_fan_curve 64
+  compute_per_fan_speeds "$(compute_interpolated_fan_speed "$TEMPERATURE_FOR_THE_FAN_CURVE")"
+
+  # CPU 1 at 41°C runs every fan at 50%, CPU 2 at 64°C asks for 70% on fans 4 and 5 ; frigate, in no zone,
+  # still drives every fan at 62%
+  assert_equals "55" "$TEMPERATURE_FOR_THE_FAN_CURVE" "frigate, placed at 55°C, is the hottest outside the zones"
+  assert_equals "62 62 62 70 70 62" "$EXTRA_DEVICES_FAN_SPEEDS"
+  assert_equals "CPU 2 64°C drives cpu2 (fans 4 5)" "$FAN_ZONES_DRIVING"
+}
+
+function test_a_zone_bias_replaces_the_side_bias_on_its_fans() {
+  given_six_fans_on_the_curve
+  given_zones "[zone rear-left]" "fans = 1 2" "bias = 10"
+  FAN_SPEED_BIAS_ENABLED=true FAN_SPEED_BIAS_POINTS=(20 15 10 0 0 0)
+  resolve_fan_zones
+  compute_per_fan_speeds 50
+  assert_equals "60 60 60 50 50 50" "$EXTRA_DEVICES_FAN_SPEEDS" "fans 1 and 2 get the zone's 10, fan 3 keeps the side bias"
+}
+
+function test_no_fan_runs_more_than_30_points_below_the_fastest() {
+  given_six_fans_on_the_curve
+  given_zones "[zone hot]" "fans = 1 2"
+  resolve_fan_zones
+  FAN_ZONE_SPEED[hot]=95
+  compute_per_fan_speeds 50
+  assert_equals "95 95 65 65 65 65" "$EXTRA_DEVICES_FAN_SPEEDS"
+}
+
+function test_a_missing_device_raises_the_zones_too() {
+  given_six_fans_on_the_curve
+  given_zones "[zone hot]" "fans = 1 2"
+  resolve_fan_zones
+  FAN_ZONE_SPEED[hot]=62
+  EXTRA_DEVICES_MISSING_BOOST=10
+  compute_per_fan_speeds 60
+  assert_equals "72 72 60 60 60 60" "$EXTRA_DEVICES_FAN_SPEEDS" "every fan gets the boost : the curve's 60 already has it"
+}
+
+function test_the_controller_runs_the_flex_bay_zone_on_fans_1_and_2() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  given_the_flex_bay_in_its_bays
+  given_zones "[zone rear-left]" "fans = 1 2" "bays = 12 13"
+
+  local -r OUTPUT=$(run_controller "$CONTROLLER_TEMPERATURE_LINE_PATTERN" 2)
+
+  assert_contains "$OUTPUT" "Fan zones: Enabled"
+  assert_contains "$OUTPUT" "rear-left: fans 1 2: frigate (bay 13), frigate2 (bay 12)"
+  assert_contains "$OUTPUT" "62/62/50/50/50/50"
+  assert_contains "$OUTPUT" "frigate 45°C drives rear-left (fans 1 2)."
+  assert_contains "$OUTPUT" "User interpolated fan profile (50%)" "the CPUs alone set every fan"
+  assert_not_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x00 0x3e")" "fan 1 at 62%"
+  assert_equals "0" "$(count_ipmitool_calls_matching "raw 0x30 0x30 0x02 0x02 ")" "fan 3 is left to the broadcast command"
+}
+
+function test_the_status_page_shows_the_zones() {
+  given_the_controller_runs_on_the_r730xd
+  given_six_fans
+  given_the_flex_bay_in_its_bays
+  given_zones "[zone rear-left]" "fans = 1 2" "bays = 12 13"
+  export STATUS_PAGE="$TEST_TEMPORARY_DIRECTORY/status/fan.html"
+  rm -rf "${STATUS_PAGE%/*}"
+  mkdir -p "${STATUS_PAGE%/*}"
+
+  run_controller "$CONTROLLER_TEMPERATURE_LINE_PATTERN" 2 > /dev/null
+
+  assert_contains "$(cat "$STATUS_PAGE")" "<tr><td>rear-left</td><td>1 2</td><td>frigate 45°C</td><td>62%</td></tr>"
 }
