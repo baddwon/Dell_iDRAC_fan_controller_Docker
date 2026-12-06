@@ -4,16 +4,34 @@ What changed in this fork of tigerblue77's controller, newest first, on the `ext
 
 **Upgrading** means: pull the image, recreate the container. Anything else an entry needs is under **To upgrade**.
 
-## Unreleased
+## Unreleased : simpler settings files
+
+### Changed
+- **The settings are five plain files instead of one `devices.conf`**, each with comments at the top saying what every column means: `server.conf` (fans, bays, slots, zones), `groups.conf` (one line per group: `hdd = yes 40 55`), `fans.conf` (one line per zone: `rear-left = fans 1 2 : bias 10`), `devices.list` (one line per device) and `test.state` (a running fan test). See [The settings files](README.md#the-settings-files). The controller keeps them in memory and reads them again only when one changes. A line that makes no sense is left out and named in the log and by `fan-setup check`, instead of being read as a wrong number.
+- **Zones are places**: `rear-left = bays 12 13, slot 6, cpu 1` in `server.conf`. A card is found by its **slot**, through the CPU port (PCIe root port) it hangs off, which discovery now records for every card. A drive or card moved to another bay or slot moves to that place's zone on the next rescan. Device names still work for anything with no bay or slot.
+- **Groups have names of your own**: `fan-setup group array2 yes 38 50`, then `fan-setup move bays 0-3 to array2`. `: model ST600*` in a group's line puts new devices of that model in it on a rescan. `hdd`, `nvme`, `gpu` and `other` always exist, and the log's group columns stay one per type.
+- **Profiles have two layers**: `profiles/<vendor>/<model>/base.conf` (what every server of a model shares: fans and slots) and a layout file per build (bays, zones, zone fans, groups, settings). The R730xd profile is now `dell/r730xd/12lff-flexbay` (or just `12lff-flexbay`). Loading a profile copies it into the settings files, keeping any group it doesn't name. A saved profile is one file with every section. See [PROFILE-GUIDE.md](PROFILE-GUIDE.md).
+- The log's Comment column names what drives a zone only when that changes, not each time its temperature moves a degree.
+- The fan map report suggests fans for each place, in the `fan-setup zone` form.
+- Every `fan-setup` command works with or without `--` (`fan-setup check` is `fan-setup --check`).
 
 ### Added
+- `fan-setup show [groups, devices, zones, fans or slots]`: the whole setup as tables, with each device's place, temperature, limits and zone, and each card's slot or port.
+- `fan-setup move`, `group`, `zone`, `slot` and `forget`: change the settings files without an editor. Each one checks what it is given and changes nothing when it is wrong.
 - [GETTING-STARTED.md](GETTING-STARTED.md): a step-by-step path from install to fan zones, with what you should see at each step.
 - An Unraid template, [`unraid/`](unraid/README.md), that starts in monitoring-only mode.
 - This changelog.
 - `fan-setup` offers a matching profile on its first run (same model and fan count), and says how to build one when none fits.
-- `fan-setup --check`: a read-only check of the setup, line by line, with what to fix. `fan-setup --check fans` raises fan 1 for 2 minutes to prove single fans can be set.
-- `fan-setup --ai-prompt`: one block to paste into an AI assistant, with this server's fans, sensors and devices (no serial numbers), to have it write a profile.
+- `fan-setup check`: a read-only check of the setup, line by line, with what to fix. `fan-setup check fans` raises fan 1 for 2 minutes to prove single fans can be set.
+- `fan-setup ai-prompt`: one block to paste into an AI assistant, with this server's fans, sensors, devices and settings files (no serial numbers), to have it write a profile.
 - [`tools/map-server.sh`](tools/map-server.sh): a read-only inventory of the host (slots, cards, drives and bays) for writing a profile.
+
+### To upgrade
+- Nothing to do: on its first start the new image converts `devices.conf` into the new files, with the same devices, limits, zones and test, so the fans run exactly as before. The old file is kept as `devices.conf.converted`, and the log says so.
+- Then, to have zones by place: `docker exec <container> fan-setup rescan` (records each card's port) and either `fan-setup load-profile <name>` or `fan-setup slot <name> <card>` plus `fan-setup zone <name> add slot <name>`. Check with `fan-setup show zones`.
+- Scripts calling `fan-setup --load-profile dell-r730xd-12lff-flexbay` need the new name, `dell/r730xd/12lff-flexbay`.
+- A profile you saved with an earlier version is in the old format (`[group hdd]`, `[zone ...]`) and won't load: load the shipped one or rebuild your setup, then `fan-setup save-profile <name>` again.
+- The slot names can't be read from the BIOS inside the container (no `dmidecode` in the image, and the BIOS table is wrong for some slots on the R730xd), so they come from a profile or `fan-setup slot`.
 
 ## 2026-12-06 : fan zones
 

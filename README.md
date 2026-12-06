@@ -363,35 +363,49 @@ In network mode, extra devices are only used when the container can prove it is 
 ### First boot
 
 1. Map a folder to `/config` (for example `-v /mnt/user/appdata/dell_idrac_fan_controller:/config`) and set `EXTRA_DEVICES=true`.
-2. Start the container. It finds your devices and writes `/config/devices.conf`, with every group **disabled**. Nothing changes yet.
-3. Run the setup and answer y/n for each group:
+2. Start the container. It finds your devices and writes the [settings files](#the-settings-files) to `/config`, with every group **disabled**. Nothing changes yet.
+3. Run the setup. It offers a [profile](#server-profiles) made for your server if there is one, then asks y/n for each group:
 
    ```
    docker exec -it <container> fan-setup
    ```
 
-   Answering n offers to open the file in `nano`, so you can set limits or enable single devices instead.
+   Answering n offers to open `groups.conf` in `nano`, so you can change the limits.
 
-The container reloads `devices.conf` by itself when it changes. No restart is needed.
+The controller reads the files again by itself whenever one changes. No restart is needed.
 
-### devices.conf
+### The settings files
 
-Devices are grouped: `hdd`, `nvme`, `gpu` and `other`. A group's limits default to the lowest limit any of its members publishes (for example a SAS drive's "Drive Trip Temperature"), and a device can override its group. The file is commented throughout.
+Five plain files in `/config`, each with comments at the top saying what every column means. Change them with the [fan-setup commands](#commands) or in any editor.
+
+| File | What it holds | Written by |
+| --- | --- | --- |
+| `server.conf` | The server: where each fan sits, the drive bays, the PCIe slots (by the CPU port each one hangs off) and the **zones** (places that share an air lane) | a profile, `fan-setup slot`, `fan-setup zone` |
+| `groups.conf` | How hot each group of devices may get, one line per group | `fan-setup`, `fan-setup group` |
+| `fans.conf` | Which fans each zone drives, and its bias, one line per zone | a profile, `fan-setup zone` |
+| `devices.list` | Every device found, one line each, with its group, bay, port and any settings of its own | `fan-setup`, rescans, `fan-setup move` |
+| `test.state` | A running [fan test](#fan-test) | `fan-test` |
+
+**groups.conf**: every device starts in the group named after its type (`hdd`, `nvme`, `gpu`, `other`), and you can add your own. A type's limits default to the lowest limit any of its devices publishes (for example a SAS drive's "Drive Trip Temperature").
 
 ```
-[group hdd]
-enabled   = yes
-start     = 35
-critical  = 55
-
-[device ST12000NM001G_ZL2XXXXX]
-name                = disk1
-enabled             = group      # yes, no, or group (follow the group)
-start               =            # empty : the group's
-critical            =
-status              = present    # missing : the drive was not found on the last scan
-bay                 = 0          # drives only : the bay its SAS controller reports, for fan zones
+[groups]
+hdd     = yes  40  55
+nvme    = yes  50  70      # Intel P4510 : warning 70, critical 79
+flexbay = yes  38  50 : model ST600*
 ```
+
+The columns are: use (`yes` raises the fans, `no` only watches), start °C, critical °C, and optionally `: model <pattern>` so new devices of that model join the group on a rescan.
+
+**devices.list**: one line per device, written by `fan-setup`. A rescan adds new devices, marks removed ones `missing` (never deletes them) and keeps everything you set. The `own` column holds settings for one device instead of its group's, such as `enabled=no` or `critical=50`.
+
+```
+# name   | type | group   | bay | port         | limit | status  | own         | id              | model       | source
+flex1  | hdd  | flexbay |  13 |              |    60 | present |             | serial:TESTSAS1 | ST600MM0006 | unraid
+cache    | nvme | nvme    |     | 0000:00:02.3 |    79 | present |             | serial:TEST...  | INTEL SS... | hwmon
+```
+
+**An old `devices.conf`** (from earlier versions of this fork) is converted on the first start: same devices, limits, zones and test, so the fans run exactly as before. The old file is kept as `devices.conf.converted`.
 
 ### Fan speed bias
 
@@ -409,25 +423,43 @@ Every fan normally runs at the speed the curve picks. A fan speed bias lets the 
 
 ### Fan zones
 
-By default every device drives every fan. A **zone** says which fans cool a place in the server, so a hot part raises only the fans in front of it. Zones go in `devices.conf` (or come from a profile):
+By default every device drives every fan. A **zone** is a place in the server that a few fans cool, so a hot part raises only the fans in front of it. Its places go in `server.conf` and its fans in `fans.conf` (or both come from a profile):
 
 ```
-[zone rear-left]
-fans    = 1 2          # the zone's fans, as the iDRAC numbers them (1-2 and 1,2 work too)
-bays    = 12 13        # drives, by the bay number their SAS controller reports
-devices = cache        # anything else, by its name in devices.conf
-cpus    = 1            # CPUs, by number
-bias    = 10           # optional: extra points at low speed for these fans, instead of FAN_SPEED_BIAS
+# server.conf
+[slots]
+slot 6 = 0000:00:02.2 0000:00:02.3    # riser 3, CPU 1
+
+[zones]
+rear-left    = bays 12 13, slot 6     # drives by bay, cards by slot, CPUs by number, anything else by name
+right-middle = slot 4, cpu 2
+
+# fans.conf
+[zones]
+rear-left    = fans 1 2 : bias 10     # the zone's fans, as the iDRAC numbers them ; the bias is optional
+right-middle = fans 4 5
+```
+
+The same with commands:
+
+```
+docker exec <container> fan-setup slot 6 cache cache2              # slot 6 is where these cards are
+docker exec <container> fan-setup zone rear-left add bays 12 13 slot 6
+docker exec <container> fan-setup zone rear-left fans 1 2
+docker exec <container> fan-setup zone rear-left bias 10
+docker exec <container> fan-setup show zones                       # what each zone holds now
 ```
 
 - Each zone takes its hottest member, places it on the curve with that member's own start and critical (the same way as any device), and asks for that speed on its fans. Every fan runs at the **highest** of the curve and of each zone it belongs to. A fan can be in several zones.
 - Whatever is in no zone, CPUs included, drives every fan, exactly as without zones.
-- **Bays**: the controller records each drive's bay in its `[device]` section (`bay = 13`) on every rescan, from `/sys/class/sas_device`, which works without a backplane enclosure. A drive moved to another bay moves to that bay's zone after `fan-setup --rescan`. `fan-setup --list` shows the bays. To check how the numbers sit on the front, blink a few drives from the iDRAC (Storage, Physical Disks, Blink), including one in the middle.
+- **Places, not names**: a zone holds places, so a drive or card moved to another bay or slot moves to that place's zone on the next rescan, and a new drive in a zoned bay is covered at once. A device name works too, for something with no bay or slot.
+- **Bays** come from `/sys/class/sas_device`, which works without a backplane enclosure. To check how the numbers sit on the front, blink a few drives from the iDRAC (Storage, Physical Disks, Blink), including one in the middle.
+- **Slots** are known by the CPU port (PCIe root port) a card hangs off, which `fan-setup show slots` lists for every card found. The container can't read the slot names from the BIOS (that needs `dmidecode`, which the image doesn't have, and the BIOS table is wrong on some servers anyway), so a slot gets its name from a profile or from `fan-setup slot <name> <port or card>`.
 - A zone's `bias` replaces `FAN_SPEED_BIAS` on its fans, with the same fade. Fans in no biased zone keep `FAN_SPEED_BIAS`.
 - Unchanged: a device at its critical temperature or a hot CPU hands every fan to Dell, a missing device raises every fan, and a hot zone still ramps through the same hysteresis.
 - **No fan runs more than 30 points below the fastest one.** The slower fans are raised to close the gap, so the slow ones don't let air loop back.
-- The Comment column says when a zone asks for more than the curve gives every fan, e.g. "flex1 45°C drives rear-left (fans 1 2).", and when that stops. The startup log lists each zone and what is in it. The status page has a zones table.
-- Zones need `HIGH_FAN_SPEED` (a curve) and an iDRAC that sets single fans. If the iDRAC refuses a single-fan command, zones switch off and every device drives every fan again. A zone line that doesn't fit the server (a fan it doesn't have, a name no device has) is left out and named in the startup log and the Comment column.
+- The Comment column says when a zone starts or stops asking for more than the curve gives every fan, e.g. "flex1 45°C drives rear-left (fans 1 2).". It doesn't repeat it when the temperature only moves a degree. The startup log lists each zone and what is in it. The status page has a zones table.
+- Zones need `HIGH_FAN_SPEED` (a curve) and an iDRAC that sets single fans. If the iDRAC refuses a single-fan command, zones switch off and every device drives every fan again. A line that doesn't fit the server (a fan it doesn't have, a slot not named in `server.conf`, a bias over 30) is left out and named in the log and by `fan-setup check`.
 - To find your zones, run a [fan map](#fan-map).
 
 ### Fan test
@@ -443,7 +475,7 @@ docker exec <container> fan-test off                      # end it now
 ```
 
 - `+X` adds X points to what the fan would get, `-X` takes X off, a plain number holds the fan at that speed. A test lasts 1 to 240 minutes.
-- It is kept in the `[test]` section of `devices.conf`, so the controller picks it up on its next check. When it ends, the controller switches it off there and goes back to normal, so a restart doesn't bring it back.
+- It is kept in `/config/test.state`, so the controller picks it up on its next check. When it ends, the controller switches it off there and goes back to normal, so a restart doesn't bring it back.
 - During a test, the log's Comment column reads "Test on, N min left: ..." on every check (except one where the controller has its own news), the "Fans %" column shows what each fan got, and the status page shows a banner. The check after it ends says "Test over, back to normal."
 - Past half way up the curve (half way from start to critical, for a CPU or any enabled device), a test can still raise a fan but no longer hold one below the curve, so the fans ramp up as they normally would. The comment says so.
 - Safety doesn't change: a device at its critical temperature or a hot CPU hands the fans to Dell, test or not. Only with `EXTRA_DEVICES=true`, and only on a server whose iDRAC sets single fans (the same as the bias).
@@ -458,10 +490,10 @@ docker exec -d <container> fan-test map        # start it in the background
 docker exec <container> fan-test off           # stop it early
 ```
 
-- Every 30 seconds it logs inlet, exhaust, the CPUs and every device in `devices.conf` to `/config/fan-map/fan-map-<date>.csv`.
-- At the end it writes `/config/fan-map/fan-map-<date>.txt`: how far each reading moved in each step against the rest just before it (so a room warming up doesn't count), and for each device the fewest fans that gave at least 3/4 of its best cooling. That's what goes in a profile, and what an AI assistant needs to write one (see [PROFILE-GUIDE.md](PROFILE-GUIDE.md)).
+- Every 30 seconds it logs inlet, exhaust, the CPUs and every device in `devices.list` to `/config/fan-map/fan-map-<date>.csv`.
+- At the end it writes `/config/fan-map/fan-map-<date>.txt`: how far each reading moved in each step against the rest just before it (so a room warming up doesn't count), and for each device the fewest fans that gave at least 3/4 of its best cooling. Those are the fans for the zone that device's place belongs to, what goes in a profile, and what an AI assistant needs to write one (see [PROFILE-GUIDE.md](PROFILE-GUIDE.md)).
 - `base`, `boost`, `step`, `rest` and `settle` change the plan, e.g. `fan-test map step 15` for slow-changing spinning drives.
-- It works through the same `[test]` section, so the controller stays in charge of safety. It stops on its own, with the steps it finished in the report, as soon as a CPU or any device gets half way from its start to its critical temperature (57 °C for CPUs on a 45 to 70 °C curve, 47 °C for drives at 40 to 55 °C). It always ends with the fans back to normal.
+- It works through the same `test.state`, so the controller stays in charge of safety. It stops on its own, with the steps it finished in the report, as soon as a CPU or any device gets half way from its start to its critical temperature (57 °C for CPUs on a 45 to 70 °C curve, 47 °C for drives at 40 to 55 °C). It always ends with the fans back to normal.
 
 ### Status page
 
@@ -477,21 +509,36 @@ Then open `https://<your SWAG site>/fan/fan.html`. You can also open the file st
 
 ### Server profiles
 
-On its first run, `fan-setup` offers any profile made on the same model with the same number of fans, and says how to build one when there is none. A profile is a shareable file with a tested setup for one kind of server: the curve, the bias, the group limits and the fan zones, with notes on what was tested. One comes with the image (`dell-r730xd-12lff-flexbay`). Save yours with `fan-setup --save-profile`, load one with `fan-setup --load-profile`. [PROFILE-GUIDE.md](PROFILE-GUIDE.md) explains the format, how to find which fans cool what, and has a prompt you can paste into an AI assistant to have it write a profile for your server.
+A profile is a shareable, tested setup for one kind of server: where its fans sit, its slots and bays, its zones and their fans, the group limits and the container settings, with notes on what was tested. It never holds a serial number. The ones in the image come in two layers, so a model's facts are written once:
+
+```
+profiles/dell/r730xd/base.conf             every R730xd : the fans and the slots
+profiles/dell/r730xd/12lff-flexbay.conf    one build of it : bays, zones, zone fans, groups, settings
+```
+
+On its first run, `fan-setup` offers any profile made on the same model with the same number of fans, and says how to build one when there is none. Loading one (`fan-setup load-profile dell/r730xd/12lff-flexbay`, or just `12lff-flexbay`) checks every line, then copies it into `server.conf`, `groups.conf` and `fans.conf`, and prints the container settings to put in your template. The controller only ever reads the files in `/config`. Save your own with `fan-setup save-profile <name>`: one file in `/config/profiles/` with every section. [PROFILE-GUIDE.md](PROFILE-GUIDE.md) explains the format, how to find which fans cool what, and has a prompt you can paste into an AI assistant to have it write a profile for your server.
 
 ### Commands
 
+`--` in front of a command is optional (`fan-setup --check` and `fan-setup check` are the same).
+
 | Command | What it does |
 | --- | --- |
-| `docker exec -it <container> fan-setup` | Interactive setup: y/n per group |
-| `docker exec <container> fan-setup --list` | Show every device found, with its temperature, published limit and drive bay |
-| `docker exec <container> fan-setup --rescan` | Add new devices to `devices.conf`. Missing ones are marked, never deleted, and your edits are kept |
-| `docker exec <container> fan-setup --check` | Check the setup line by line (iDRAC, settings, Unraid readings, devices, bays, zones, profiles) and say what to fix. Changes nothing |
-| `docker exec <container> fan-setup --check fans` | Raise fan 1 for 2 minutes through the running controller and report whether it rose on its own, which zones, the bias and fan tests need |
-| `docker exec <container> fan-setup --ai-prompt` | Print a prompt for an AI assistant, with this server's fans, sensors and devices (no serial numbers), to have it write a profile |
-| `docker exec <container> fan-setup --profiles` | List the server profiles you saved and the ones in the image |
-| `docker exec <container> fan-setup --save-profile <name>` | Save your setup as a profile in `/config/profiles/` |
-| `docker exec <container> fan-setup --load-profile <name>` | Apply a profile's group limits and fan zones, and print its container settings |
+| `docker exec -it <container> fan-setup` | Interactive setup: find devices, offer a profile, y/n per group |
+| `docker exec <container> fan-setup show [groups, devices, zones, fans or slots]` | The setup as tables: each group and its devices, each device with its place, temperature, limits and zone, each zone and what is in it, each fan and the zones that drive it, each slot and the cards in it |
+| `docker exec <container> fan-setup move <device or bay N> [...] to <group>` | Put devices in another group, e.g. `move bays 0-3 to array2` |
+| `docker exec <container> fan-setup group <name> yes <start> <critical> [model <pattern>]` | Make or change a group. `group <name> no` stops it raising the fans, `group <name> delete` removes it (its devices go back to their type's group) |
+| `docker exec <container> fan-setup zone <name> add <places>` | Add places to a zone, e.g. `add bays 12 13 slot 6`. Also `remove <places>`, `fans <numbers>`, `bias <points>` and `delete` |
+| `docker exec <container> fan-setup slot <name> <port or card> [...]` | Name the slot a port belongs to, e.g. `slot 4 0000:80:02.0` or `slot 6 cache cache2`. `slot <name> delete` removes it |
+| `docker exec <container> fan-setup forget <device>` | Remove a device marked missing from `devices.list` |
+| `docker exec <container> fan-setup list` | Every device found right now, with its temperature, published limit, bay and port. Changes nothing |
+| `docker exec <container> fan-setup rescan` | Add new devices to `devices.list`, mark missing ones, update bays and ports. Your settings are kept |
+| `docker exec <container> fan-setup check` | Check the setup line by line (iDRAC, settings, Unraid readings, files, devices, bays, slots, zones, profiles) and say what to fix. Changes nothing |
+| `docker exec <container> fan-setup check fans` | Raise fan 1 for 2 minutes through the running controller and report whether it rose on its own, which zones, the bias and fan tests need |
+| `docker exec <container> fan-setup ai-prompt` | Print a prompt for an AI assistant, with this server's fans, sensors, devices and settings files (no serial numbers), to have it write a profile |
+| `docker exec <container> fan-setup profiles` | List the profiles you saved and the ones in the image |
+| `docker exec <container> fan-setup save-profile <name>` | Save your setup as a profile in `/config/profiles/` |
+| `docker exec <container> fan-setup load-profile <name>` | Copy a profile into the settings files, and print its container settings |
 | `docker exec <container> fan-test on fan <N> <+X, -X or X> [for <minutes>]` | Nudge or hold single fans for a while, on top of the curve. See [Fan test](#fan-test) |
 | `docker exec <container> fan-test off` | End a fan test (or a fan map) now |
 | `docker exec -d <container> fan-test map` | Find which fans cool which device, unattended, in about 4 hours. See [Fan map](#fan-map) |

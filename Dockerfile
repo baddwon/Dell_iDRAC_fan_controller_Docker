@@ -40,7 +40,7 @@ LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 # The three commands are one RUN because the layer, not the filesystem, is what gets pulled : deleting
 # /var/lib/apt/lists from a later layer would hide the package lists without making this one any
 # smaller, and they would still be transferred. Merged, they are never committed in the first place.
-# nano is the editor "fan-setup" opens on devices.conf (extra devices).
+# nano is the editor "fan-setup" opens on groups.conf (extra devices).
 # lm-sensors is used to read the CPUs' own "high" temperature, which is the default CPU_TEMPERATURE_THRESHOLD
 # perl and libio-socket-ssl-perl are the HTTPS client : Redfish is HTTPS and the base image ships no client
 # at all - no curl, no wget, no openssl, no python3, and the perl the base image does carry is perl-base,

@@ -18,9 +18,12 @@
 #     EXTRA_DEVICES_MISSING_DEVICE_STEP percent on every check, up to 100%, until it reads again or a
 #     rescan marks it missing.
 #
-# Devices are described in DEVICES_CONF, written by "fan-setup" (first start, or on demand) and edited
-# by hand or through "fan-setup". Kept out of functions.sh so a fork carrying it merges upstream cleanly.
+# The settings live in five plain files next to DEVICES_CONF (see "the configuration files" below),
+# written by "fan-setup" and edited by hand or through it. Kept out of functions.sh so a fork carrying
+# it merges upstream cleanly.
 
+# The single settings file of earlier versions : converted on first start, and its folder (/config)
+# holds the files that replace it
 DEVICES_CONF="${DEVICES_CONF:-/config/devices.conf}"
 EXTRA_DEVICES_SYS_ROOT="${EXTRA_DEVICES_SYS_ROOT:-/sys}"
 UNRAID_EMHTTP="${UNRAID_EMHTTP:-/unraid/emhttp}"
@@ -31,8 +34,8 @@ EXTRA_DEVICES_MISSING_DEVICE_STEP="${EXTRA_DEVICES_MISSING_DEVICE_STEP:-10}"
 # this, its readings are not trusted
 EXTRA_DEVICES_UNRAID_MAX_AGE="${EXTRA_DEVICES_UNRAID_MAX_AGE:-300}"
 
-# group -> "CRITICAL SPAN" : the CRITICAL used when no member publishes one, and how far below CRITICAL
-# the START sits by default
+# The four types of device, and the group each one starts in : type -> "CRITICAL SPAN", the CRITICAL
+# used when no device publishes one, and how far below CRITICAL the START sits by default
 function extra_device_group_defaults() {
   case "$1" in
     hdd)   echo "55 20" ;;
@@ -42,7 +45,7 @@ function extra_device_group_defaults() {
   esac
 }
 
-readonly EXTRA_DEVICE_GROUPS="hdd nvme gpu other"
+readonly EXTRA_DEVICE_TYPES="hdd nvme gpu other"
 
 function extra_device_group_title() {
   case "$1" in
@@ -77,6 +80,7 @@ function trimmed() {
 # A sysfs attribute, printable characters only, without surrounding spaces
 function read_trimmed() {
   local VALUE
+  [ -r "$1" ] || return 0
   VALUE=$(tr -dc '[:print:]' < "$1" 2>/dev/null) || return 0
   trimmed "$VALUE"
 }
@@ -169,14 +173,23 @@ function drive_bay() {
 
 # --- discovery ------------------------------------------------------------------------------------
 
+# The CPU port (PCIe root port) a device hangs off, from its path in /sys : the one component right
+# under the root complex, however many switches, risers and carriers sit between. A slot is wired to
+# the same port on every server of a model, so the port says which slot a card is in.
+# Usage : root_port /sys/devices/pci0000:80/0000:80:02.0/0000:82:00.0/... -> 0000:80:02.0
+function root_port() {
+  [[ "$1" =~ /pci[0-9a-f]{4}:[0-9a-f]{2}/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) ]] && echo "${BASH_REMATCH[1]}"
+  return 0
+}
+
 # Every device this container can read a temperature of, one per line :
-#   id|group|name|model|source|published critical|published start|current temperature|bay
+#   id|type|name|model|source|published critical|published start|current temperature|bay|port
 # id is serial:<serial> for drives and pci:<address> for cards, which survive a reboot and a slot change.
 # A drive that both hwmon and Unraid report (an NVMe pool) is listed once, read from hwmon, named by Unraid
 function discover_extra_devices() {
   local -A SEEN=()
   local -A UNRAID_NAME_OF_SERIAL=()
-  local LINE NAME ID TEMPERATURE SERIAL CONTROLLER HWMON MODEL CRITICAL
+  local LINE NAME ID TEMPERATURE SERIAL CONTROLLER HWMON MODEL CRITICAL PORT
 
   # Serials sysfs knows, to find them inside Unraid's "model_serial[_wwn]" ids
   local -a KNOWN_SERIALS=()
@@ -214,7 +227,10 @@ function discover_extra_devices() {
     [ -n "$HWMON" ] || continue
     CRITICAL=$(hwmon_lowest_limit "$HWMON" crit)
     NAME="${UNRAID_NAME_OF_SERIAL[$SERIAL]:-$(basename "$CONTROLLER")}"
-    echo "serial:$SERIAL|nvme|$NAME|$MODEL|hwmon|$CRITICAL||$(hwmon_hottest_temperature "$HWMON")|"
+    TEMPERATURE=$(hwmon_hottest_temperature "$HWMON")
+    PORT=$(readlink -f "$CONTROLLER")
+    PORT=$(root_port "$PORT")
+    echo "serial:$SERIAL|nvme|$NAME|$MODEL|hwmon|$CRITICAL||$TEMPERATURE||$PORT"
     SEEN[$SERIAL]=1
   done
 
@@ -234,7 +250,7 @@ function discover_extra_devices() {
     CHIP=$(read_trimmed "$DIRECTORY/name")
     CRITICAL=$(hwmon_lowest_limit "$DIRECTORY" crit)
     TEMPERATURE=$(hwmon_hottest_temperature "$DIRECTORY")
-    echo "pci:$ADDRESS|$GROUP|$CHIP ($ADDRESS)|$CHIP|hwmon|$CRITICAL||$TEMPERATURE|"
+    echo "pci:$ADDRESS|$GROUP|$CHIP ($ADDRESS)|$CHIP|hwmon|$CRITICAL||$TEMPERATURE||$(root_port "$DEVICE")"
   done
 
   # Hard drives : Unraid's own readings, and the trip temperature a SAS drive publishes
@@ -249,91 +265,335 @@ function discover_extra_devices() {
     SEEN[$SERIAL]=1
     MODEL=${ID%%_"$SERIAL"*}
     [ "$TEMPERATURE" == "*" ] && TEMPERATURE="spun down"
-    echo "serial:$SERIAL|hdd|$NAME|$MODEL|unraid|$(unraid_drive_trip_temperature "$NAME")||$TEMPERATURE|${BAY_OF_SERIAL[$SERIAL]:-}"
+    echo "serial:$SERIAL|hdd|$NAME|$MODEL|unraid|$(unraid_drive_trip_temperature "$NAME")||$TEMPERATURE|${BAY_OF_SERIAL[$SERIAL]:-}|"
   done <<< "$(unraid_disks)"
 }
 
-# --- devices.conf ---------------------------------------------------------------------------------
+# --- the configuration files ----------------------------------------------------------------------
+# Five plain files in FAN_CONFIG_DIRECTORY, each with one job :
+#
+#   server.conf    where things plug in : bays, PCIe slots, and zones (places sharing an air lane)
+#   groups.conf    how hot each group of devices may get, one line per group
+#   fans.conf      which fans each zone drives, and its bias, one line per zone
+#   devices.list   every device found, one line each. Written by fan-setup, read by everything
+#   test.state     a running fan test. Written by fan-test, the only file the controller writes
+#
+# They replace DEVICES_CONF (the single file of earlier versions), converted once by convert_devices_conf.
+# The controller keeps them parsed in memory and reads them again only when one changes.
 
-# Loads DEVICES_CONF into EXTRA_GROUP_*, EXTRA_DEVICE_*, EXTRA_ZONE_* and FAN_TEST_* maps. Lines are
-# "key = value", a "#" starts a comment, sections are "[group <name>]", "[device <id>]", "[zone <name>]"
-# and "[test]"
-function load_devices_conf() {
-  declare -gA EXTRA_GROUP_ENABLED=() EXTRA_GROUP_START=() EXTRA_GROUP_CRITICAL=()
-  declare -gA FAN_TEST_FANS=()
-  FAN_TEST_ENABLED=no
-  FAN_TEST_ENDS=""
-  declare -gA EXTRA_DEVICE_GROUP=() EXTRA_DEVICE_NAME=() EXTRA_DEVICE_MODEL=() EXTRA_DEVICE_SOURCE=() \
-    EXTRA_DEVICE_ENABLED=() EXTRA_DEVICE_START=() EXTRA_DEVICE_CRITICAL=() EXTRA_DEVICE_PUBLISHED_CRITICAL=() \
-    EXTRA_DEVICE_STATUS=() EXTRA_DEVICE_BAY=()
-  declare -ga EXTRA_DEVICE_IDS=() EXTRA_ZONE_NAMES=()
-  declare -gA EXTRA_ZONE_FANS=() EXTRA_ZONE_BAYS=() EXTRA_ZONE_DEVICES=() EXTRA_ZONE_CPUS=() EXTRA_ZONE_BIAS=()
-  [ -r "$DEVICES_CONF" ] || return 1
-  local LINE KIND SECTION KEY VALUE
+function set_fan_config_paths() {
+  FAN_CONFIG_DIRECTORY="${DEVICES_CONF%/*}"
+  SERVER_CONF="$FAN_CONFIG_DIRECTORY/server.conf"
+  GROUPS_CONF="$FAN_CONFIG_DIRECTORY/groups.conf"
+  FANS_CONF="$FAN_CONFIG_DIRECTORY/fans.conf"
+  DEVICES_LIST="$FAN_CONFIG_DIRECTORY/devices.list"
+  FAN_TEST_STATE="$FAN_CONFIG_DIRECTORY/test.state"
+}
+set_fan_config_paths
+
+# Prints "section|key|value|note" for each "key = value" line : "[name]" starts a section, "#" a note.
+# Usage : read_config_lines FILE
+function read_config_lines() {
+  local LINE SECTION="" KEY VALUE NOTE
   while IFS= read -r LINE || [ -n "$LINE" ]; do
-    LINE="${LINE%%#*}"
+    NOTE=""
+    if [[ "$LINE" == *"#"* ]]; then
+      NOTE=$(trimmed "${LINE#*#}")
+      LINE=${LINE%%#*}
+    fi
     LINE=$(trimmed "$LINE")
     [ -n "$LINE" ] || continue
-    if [[ "$LINE" =~ ^\[(group|device|zone)[[:space:]]+([^]]+)\]$ ]]; then
-      KIND=${BASH_REMATCH[1]}; SECTION=$(trimmed "${BASH_REMATCH[2]}")
-      [ "$KIND" == device ] && EXTRA_DEVICE_IDS+=("$SECTION")
-      [ "$KIND" == zone ] && EXTRA_ZONE_NAMES+=("$SECTION")
-      continue
-    fi
-    if [ "$LINE" == "[test]" ]; then
-      KIND="test"; SECTION="test"
+    if [[ "$LINE" =~ ^\[([^]]+)\]$ ]]; then
+      SECTION=$(trimmed "${BASH_REMATCH[1]}")
       continue
     fi
     [[ "$LINE" == *=* ]] || continue
     KEY=$(trimmed "${LINE%%=*}")
     VALUE=$(trimmed "${LINE#*=}")
-    case "$KIND:$KEY" in
-      group:enabled) EXTRA_GROUP_ENABLED[$SECTION]=$VALUE ;;
-      group:start) EXTRA_GROUP_START[$SECTION]=$VALUE ;;
-      group:critical) EXTRA_GROUP_CRITICAL[$SECTION]=$VALUE ;;
-      device:group) EXTRA_DEVICE_GROUP[$SECTION]=$VALUE ;;
-      device:name) EXTRA_DEVICE_NAME[$SECTION]=$VALUE ;;
-      device:model) EXTRA_DEVICE_MODEL[$SECTION]=$VALUE ;;
-      device:source) EXTRA_DEVICE_SOURCE[$SECTION]=$VALUE ;;
-      device:enabled) EXTRA_DEVICE_ENABLED[$SECTION]=$VALUE ;;
-      device:start) EXTRA_DEVICE_START[$SECTION]=$VALUE ;;
-      device:critical) EXTRA_DEVICE_CRITICAL[$SECTION]=$VALUE ;;
-      device:published_critical) EXTRA_DEVICE_PUBLISHED_CRITICAL[$SECTION]=$VALUE ;;
-      device:status) EXTRA_DEVICE_STATUS[$SECTION]=$VALUE ;;
-      device:bay) EXTRA_DEVICE_BAY[$SECTION]=$VALUE ;;
-      zone:fans) EXTRA_ZONE_FANS[$SECTION]=$VALUE ;;
-      zone:bays) EXTRA_ZONE_BAYS[$SECTION]=$VALUE ;;
-      zone:devices) EXTRA_ZONE_DEVICES[$SECTION]=$VALUE ;;
-      zone:cpus) EXTRA_ZONE_CPUS[$SECTION]=$VALUE ;;
-      zone:bias) EXTRA_ZONE_BIAS[$SECTION]=$VALUE ;;
-      test:enabled) FAN_TEST_ENABLED=$VALUE ;;
-      test:ends) FAN_TEST_ENDS=$VALUE ;;
-      # "fan 4" : the number is kept as written, read_fan_test() checks it
-      test:fan\ *) FAN_TEST_FANS[${KEY#fan }]=$VALUE ;;
+    echo "$SECTION|$KEY|$VALUE|$NOTE"
+  done < "$1"
+}
+
+# What changed since the last load : one modification time per file
+function fan_config_signature() {
+  stat -c %Y "$SERVER_CONF" "$GROUPS_CONF" "$FANS_CONF" "$DEVICES_LIST" "$FAN_TEST_STATE" 2>/dev/null | tr '\n' ' '
+}
+
+# Empties every map the files fill
+function clear_fan_config() {
+  declare -ga EXTRA_GROUP_NAMES=() EXTRA_DEVICE_IDS=() EXTRA_ZONE_NAMES=() SERVER_BAY_AREAS=() SERVER_SLOT_NAMES=()
+  declare -gA EXTRA_GROUP_ENABLED=() EXTRA_GROUP_START=() EXTRA_GROUP_CRITICAL=() EXTRA_GROUP_MODEL=() EXTRA_GROUP_NOTE=()
+  declare -gA EXTRA_DEVICE_TYPE=() EXTRA_DEVICE_GROUP=() EXTRA_DEVICE_NAME=() EXTRA_DEVICE_MODEL=() \
+    EXTRA_DEVICE_SOURCE=() EXTRA_DEVICE_ENABLED=() EXTRA_DEVICE_START=() EXTRA_DEVICE_CRITICAL=() \
+    EXTRA_DEVICE_PUBLISHED_CRITICAL=() EXTRA_DEVICE_STATUS=() EXTRA_DEVICE_BAY=() EXTRA_DEVICE_PORT=()
+  declare -gA EXTRA_ZONE_BAYS=() EXTRA_ZONE_SLOTS=() EXTRA_ZONE_CPUS=() EXTRA_ZONE_DEVICES=() EXTRA_ZONE_NOTE=() \
+    EXTRA_ZONE_FANS=() EXTRA_ZONE_BIAS=() EXTRA_ZONE_FANS_NOTE=()
+  declare -gA SERVER_SETTING=() SERVER_FAN_POSITION=() SERVER_BAYS=() SERVER_BAY_NOTE=() SERVER_SLOT_PORTS=() SERVER_SLOT_NOTE=()
+  declare -gA FAN_TEST_FANS=()
+  FAN_TEST_ENABLED=no
+  FAN_TEST_ENDS=""
+  FAN_CONFIG_PROBLEMS=""
+}
+
+# Adds ZONE to EXTRA_ZONE_NAMES once
+function add_zone_name() {
+  [[ " ${EXTRA_ZONE_NAMES[*]} " == *" $1 "* ]] || EXTRA_ZONE_NAMES+=("$1")
+}
+
+# A zone's places, "bays 12 13, slot 6, cpu 2, cache" : bays, slots and CPUs by number or name, anything
+# else a device by name. Usage : parse_zone_places ZONE "places"
+function parse_zone_places() {
+  local -r ZONE="$1"
+  local ITEM WORDS
+  local -a ITEMS=()
+  IFS=',' read -r -a ITEMS <<< "$2"
+  for ITEM in "${ITEMS[@]}"; do
+    ITEM=$(trimmed "$ITEM")
+    [ -n "$ITEM" ] || continue
+    WORDS=""
+    [[ "$ITEM" == *" "* ]] && WORDS=${ITEM#* }
+    case "${ITEM%% *}" in
+      bay|bays) EXTRA_ZONE_BAYS[$ZONE]+="${EXTRA_ZONE_BAYS[$ZONE]:+ }${WORDS:-?}" ;;
+      slot|slots) EXTRA_ZONE_SLOTS[$ZONE]+="${EXTRA_ZONE_SLOTS[$ZONE]:+ }${WORDS:-?}" ;;
+      cpu|cpus) EXTRA_ZONE_CPUS[$ZONE]+="${EXTRA_ZONE_CPUS[$ZONE]:+ }${WORDS:-?}" ;;
+      *) EXTRA_ZONE_DEVICES[$ZONE]+="${EXTRA_ZONE_DEVICES[$ZONE]:+ }$ITEM" ;;
     esac
-  done < "$DEVICES_CONF"
-  DEVICES_CONF_LOADED_MTIME=$(stat -c %Y "$DEVICES_CONF" 2>/dev/null)
+  done
+}
+
+# The places of a zone as server.conf writes them : "bays 12 13, slot 6, cpu 2, cache"
+function zone_places_text() {
+  local -r ZONE="$1"
+  local TEXT="" WORD
+  if [ -n "${EXTRA_ZONE_BAYS[$ZONE]:-}" ]; then
+    [[ "${EXTRA_ZONE_BAYS[$ZONE]}" == *" "* ]] && TEXT="bays " || TEXT="bay "
+    TEXT+="${EXTRA_ZONE_BAYS[$ZONE]}"
+  fi
+  [ -n "${EXTRA_ZONE_SLOTS[$ZONE]:-}" ] && TEXT+="${TEXT:+, }slot ${EXTRA_ZONE_SLOTS[$ZONE]}"
+  [ -n "${EXTRA_ZONE_CPUS[$ZONE]:-}" ] && TEXT+="${TEXT:+, }cpu ${EXTRA_ZONE_CPUS[$ZONE]}"
+  for WORD in ${EXTRA_ZONE_DEVICES[$ZONE]:-}; do TEXT+="${TEXT:+, }$WORD"; done
+  echo "$TEXT"
+}
+
+# What is wrong in a group line ("yes 40 55 : model ST600*"), or nothing
+function group_line_problem() {
+  local ENABLED START CRITICAL EXTRA
+  read -r ENABLED START CRITICAL EXTRA <<< "${1%%:*}"
+  if ! [[ "$ENABLED" =~ ^(yes|no)$ ]]; then echo "the first word must be yes or no"
+  elif ! [[ "$START" =~ ^[0-9]+$ && "$CRITICAL" =~ ^[0-9]+$ ]]; then echo "start and critical must be whole °C"
+  elif (( 10#$START >= 10#$CRITICAL )); then echo "start ($START°C) must be below critical ($CRITICAL°C)"
+  elif [ -n "$EXTRA" ]; then echo "\"$EXTRA\" : expected \"use start critical\", then \": model <name>\""
+  elif [[ "$1" == *:* ]] && ! [[ "$(trimmed "${1#*:}")" =~ ^model\ +[^\ ] ]]; then echo "after \":\" only \"model <name>\" is known"
+  fi
+}
+
+# One groups.conf line into the maps. Usage : set_group_line NAME VALUE [NOTE]
+function set_group_line() {
+  local -r NAME="$1" VALUE="$2"
+  local ENABLED START CRITICAL
+  read -r ENABLED START CRITICAL _ <<< "${VALUE%%:*}"
+  [[ " ${EXTRA_GROUP_NAMES[*]} " == *" $NAME "* ]] || EXTRA_GROUP_NAMES+=("$NAME")
+  EXTRA_GROUP_ENABLED[$NAME]=$ENABLED; EXTRA_GROUP_START[$NAME]=$((10#$START)); EXTRA_GROUP_CRITICAL[$NAME]=$((10#$CRITICAL))
+  EXTRA_GROUP_MODEL[$NAME]=""
+  if [[ "$VALUE" == *:* ]]; then
+    local MODEL
+    MODEL=$(trimmed "${VALUE#*:}")
+    EXTRA_GROUP_MODEL[$NAME]=$(trimmed "${MODEL#model }")
+  fi
+  EXTRA_GROUP_NOTE[$NAME]=${3:-}
+}
+
+# What is wrong in a fans.conf line ("fans 1 2 : bias 10"), or nothing
+function zone_fans_line_problem() {
+  local PART N FANS=false
+  local -a PARTS
+  IFS=':' read -r -a PARTS <<< "$1"
+  for PART in "${PARTS[@]}"; do
+    PART=$(trimmed "$PART")
+    case "$PART" in
+      fan\ *|fans\ *)
+        FANS=true
+        for N in $(zone_numbers "${PART#* }"); do
+          [[ "$N" =~ ^[0-9]+$ ]] || { echo "fans must be numbers or ranges, e.g. 1 2 or 1-2 (not ${N#bad:})"; return; }
+        done
+        ;;
+      bias\ *)
+        N=$(trimmed "${PART#bias}")
+        if ! [[ "$N" =~ ^[0-9]+$ ]] || (( 10#$N > MAXIMUM_FAN_SPEED_BIAS )); then echo "bias must be 0 to $MAXIMUM_FAN_SPEED_BIAS"; return; fi
+        ;;
+      *) echo "\"$PART\" : expected \"fans <numbers>\" and \"bias <points>\""; return ;;
+    esac
+  done
+  $FANS || echo "no \"fans <numbers>\""
+}
+
+# One fans.conf line into the maps. Usage : set_zone_fans_line ZONE VALUE [NOTE]
+function set_zone_fans_line() {
+  local -r ZONE="$1"
+  local PART
+  local -a PARTS
+  add_zone_name "$ZONE"
+  EXTRA_ZONE_FANS[$ZONE]=""; EXTRA_ZONE_BIAS[$ZONE]=""
+  IFS=':' read -r -a PARTS <<< "$2"
+  for PART in "${PARTS[@]}"; do
+    PART=$(trimmed "$PART")
+    case "$PART" in
+      fan\ *|fans\ *) EXTRA_ZONE_FANS[$ZONE]=$(trimmed "${PART#* }") ;;
+      bias\ *) EXTRA_ZONE_BIAS[$ZONE]=$(trimmed "${PART#bias}") ;;
+    esac
+  done
+  EXTRA_ZONE_FANS_NOTE[$ZONE]=${3:-}
+}
+
+# One server.conf line into the maps. Usage : set_server_line SECTION KEY VALUE [NOTE]
+function set_server_line() {
+  local -r SECTION="$1" VALUE="$3" NOTE="${4:-}"
+  local KEY="$2"
+  case "$SECTION" in
+    server) SERVER_SETTING[$KEY]=$VALUE ;;
+    fans) [[ "$KEY" =~ ^fan\ +([0-9]+)$ ]] && SERVER_FAN_POSITION[${BASH_REMATCH[1]}]=$VALUE ;;
+    bays)
+      [[ " ${SERVER_BAY_AREAS[*]} " == *" $KEY "* ]] || SERVER_BAY_AREAS+=("$KEY")
+      SERVER_BAYS[$KEY]=$VALUE; SERVER_BAY_NOTE[$KEY]=$NOTE
+      ;;
+    slots)
+      KEY=$(trimmed "${KEY#slot}")
+      [[ " ${SERVER_SLOT_NAMES[*]} " == *" $KEY "* ]] || SERVER_SLOT_NAMES+=("$KEY")
+      SERVER_SLOT_PORTS[$KEY]=$VALUE; SERVER_SLOT_NOTE[$KEY]=$NOTE
+      ;;
+    zones)
+      add_zone_name "$KEY"
+      EXTRA_ZONE_BAYS[$KEY]=""; EXTRA_ZONE_SLOTS[$KEY]=""; EXTRA_ZONE_CPUS[$KEY]=""; EXTRA_ZONE_DEVICES[$KEY]=""
+      parse_zone_places "$KEY" "$VALUE"
+      EXTRA_ZONE_NOTE[$KEY]=$NOTE
+      ;;
+  esac
+}
+
+# Loads every file there is into the EXTRA_*, SERVER_* and FAN_TEST_* maps. A line that makes no sense
+# is left out and named in FAN_CONFIG_PROBLEMS. Fails when there is no devices.list yet : nothing was
+# set up
+function load_fan_config() {
+  clear_fan_config
+  [ -r "$DEVICES_LIST" ] || return 1
+  local SECTION KEY VALUE NOTE PROBLEM
+  if [ -r "$SERVER_CONF" ]; then
+    while IFS='|' read -r SECTION KEY VALUE NOTE; do
+      [ -n "$KEY" ] && set_server_line "$SECTION" "$KEY" "$VALUE" "$NOTE"
+    done <<< "$(read_config_lines "$SERVER_CONF")"
+  fi
+  if [ -r "$GROUPS_CONF" ]; then
+    while IFS='|' read -r SECTION KEY VALUE NOTE; do
+      [ "$SECTION" == groups ] || continue
+      PROBLEM=$(group_line_problem "$VALUE")
+      if [ -n "$PROBLEM" ]; then FAN_CONFIG_PROBLEMS+="groups.conf $KEY: $PROBLEM"$'\n'; continue; fi
+      set_group_line "$KEY" "$VALUE" "$NOTE"
+    done <<< "$(read_config_lines "$GROUPS_CONF")"
+  fi
+  if [ -r "$FANS_CONF" ]; then
+    while IFS='|' read -r SECTION KEY VALUE NOTE; do
+      [ "$SECTION" == zones ] || continue
+      PROBLEM=$(zone_fans_line_problem "$VALUE")
+      if [ -n "$PROBLEM" ]; then FAN_CONFIG_PROBLEMS+="fans.conf $KEY: $PROBLEM"$'\n'; continue; fi
+      set_zone_fans_line "$KEY" "$VALUE" "$NOTE"
+    done <<< "$(read_config_lines "$FANS_CONF")"
+  fi
+  local LINE ID TYPE GROUP NAME BAY PORT LIMIT STATUS OWN MODEL SOURCE WORD
+  while IFS= read -r LINE || [ -n "$LINE" ]; do
+    [[ "$LINE" =~ ^[[:space:]]*(#|$) ]] && continue
+    IFS='|' read -r NAME TYPE GROUP BAY PORT LIMIT STATUS OWN ID MODEL SOURCE <<< "$LINE"
+    ID=$(trimmed "$ID")
+    [ -n "$ID" ] || continue
+    EXTRA_DEVICE_IDS+=("$ID")
+    EXTRA_DEVICE_NAME[$ID]=$(trimmed "$NAME")
+    EXTRA_DEVICE_TYPE[$ID]=$(trimmed "$TYPE")
+    EXTRA_DEVICE_GROUP[$ID]=$(trimmed "$GROUP")
+    EXTRA_DEVICE_BAY[$ID]=$(trimmed "$BAY")
+    EXTRA_DEVICE_PORT[$ID]=$(trimmed "$PORT")
+    EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]=$(trimmed "$LIMIT")
+    EXTRA_DEVICE_STATUS[$ID]=$(trimmed "$STATUS")
+    EXTRA_DEVICE_MODEL[$ID]=$(trimmed "$MODEL")
+    EXTRA_DEVICE_SOURCE[$ID]=$(trimmed "$SOURCE")
+    [ -n "${EXTRA_DEVICE_GROUP[$ID]}" ] || EXTRA_DEVICE_GROUP[$ID]=${EXTRA_DEVICE_TYPE[$ID]}
+    for WORD in $OWN; do
+      case "$WORD" in
+        enabled=yes|enabled=no) EXTRA_DEVICE_ENABLED[$ID]=${WORD#*=} ;;
+        start=[0-9]*|critical=[0-9]*)
+          if [[ "${WORD#*=}" =~ ^[0-9]+$ ]]; then
+            if [[ "$WORD" == start=* ]]; then EXTRA_DEVICE_START[$ID]=$((10#${WORD#*=})); else EXTRA_DEVICE_CRITICAL[$ID]=$((10#${WORD#*=})); fi
+          else
+            FAN_CONFIG_PROBLEMS+="devices.list ${EXTRA_DEVICE_NAME[$ID]}: \"$WORD\" is not a whole °C"$'\n'
+          fi
+          ;;
+        *) FAN_CONFIG_PROBLEMS+="devices.list ${EXTRA_DEVICE_NAME[$ID]}: \"$WORD\" (own settings are enabled=yes|no start=N critical=N)"$'\n' ;;
+      esac
+    done
+  done < "$DEVICES_LIST"
+  if [ -r "$FAN_TEST_STATE" ]; then
+    while IFS='|' read -r SECTION KEY VALUE NOTE; do
+      case "$KEY" in
+        enabled) FAN_TEST_ENABLED=$VALUE ;;
+        ends) FAN_TEST_ENDS=$VALUE ;;
+        # "fan 4" : the number is kept as written, read_fan_test() checks it
+        fan\ *) FAN_TEST_FANS[${KEY#fan }]=$VALUE ;;
+      esac
+    done <<< "$(read_config_lines "$FAN_TEST_STATE")"
+  fi
+  FAN_CONFIG_LOADED_SIGNATURE=$(fan_config_signature)
+}
+
+# One line per setting load_fan_config left out, for the log
+function print_fan_config_problems() {
+  [ -n "$FAN_CONFIG_PROBLEMS" ] || return 0
+  printf '%s' "$FAN_CONFIG_PROBLEMS" | sed 's/^/Extra devices: ignored, /'
+}
+
+# The slot server.conf names for a CPU port, or nothing
+function slot_of_port() {
+  local SLOT
+  [ -n "$1" ] || return 0
+  for SLOT in "${SERVER_SLOT_NAMES[@]}"; do
+    [[ " ${SERVER_SLOT_PORTS[$SLOT]} " == *" $1 "* ]] && { echo "$SLOT"; return 0; }
+  done
+}
+
+# Where a device is, as people say it : "bay 13", "slot 6", "port 0000:80:03.0" (a slot not named yet)
+function device_place() {
+  local -r ID="$1"
+  local SLOT
+  if [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ]; then echo "bay ${EXTRA_DEVICE_BAY[$ID]}"
+  elif SLOT=$(slot_of_port "${EXTRA_DEVICE_PORT[$ID]:-}") && [ -n "$SLOT" ]; then echo "slot $SLOT"
+  elif [ -n "${EXTRA_DEVICE_PORT[$ID]:-}" ]; then echo "port ${EXTRA_DEVICE_PORT[$ID]}"
+  fi
+}
+
+# The group a device's limits come from : its own group, or its type's when that group is gone
+function extra_device_limits_group() {
+  local GROUP="${EXTRA_DEVICE_GROUP[$1]}"
+  [[ " ${EXTRA_GROUP_NAMES[*]} " == *" $GROUP "* ]] || GROUP="${EXTRA_DEVICE_TYPE[$1]}"
+  echo "$GROUP"
 }
 
 # A device's effective settings, after its group : prints "enabled|start|critical"
 function extra_device_settings() {
   local -r ID="$1"
-  local -r GROUP="${EXTRA_DEVICE_GROUP[$ID]}"
+  local GROUP
+  GROUP=$(extra_device_limits_group "$ID")
   local ENABLED="${EXTRA_DEVICE_ENABLED[$ID]:-group}"
   [ "$ENABLED" == group ] && ENABLED="${EXTRA_GROUP_ENABLED[$GROUP]:-no}"
   [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ] || ENABLED=no
   echo "$ENABLED|${EXTRA_DEVICE_START[$ID]:-${EXTRA_GROUP_START[$GROUP]:-}}|${EXTRA_DEVICE_CRITICAL[$ID]:-${EXTRA_GROUP_CRITICAL[$GROUP]:-}}"
 }
 
-# The group's CRITICAL : the lowest its members publish, a member publishing none counting as the
-# group default. Prints "critical start where-it-came-from"
+# A type's proposed limits : CRITICAL is the lowest its devices publish, one publishing none counting as
+# the type's default. Prints "critical start where-it-came-from"
 function extra_device_group_proposed_limits() {
-  local -r GROUP="$1"
+  local -r TYPE="$1"
   local DEFAULT_CRITICAL SPAN
-  read -r DEFAULT_CRITICAL SPAN <<< "$(extra_device_group_defaults "$GROUP")"
+  read -r DEFAULT_CRITICAL SPAN <<< "$(extra_device_group_defaults "$TYPE")"
   local ID PUBLISHED LOWEST="" ORIGIN=""
   for ID in "${EXTRA_DEVICE_IDS[@]}"; do
-    [ "${EXTRA_DEVICE_GROUP[$ID]}" == "$GROUP" ] || continue
+    [ "${EXTRA_DEVICE_TYPE[$ID]}" == "$TYPE" ] || continue
     [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ] || continue
     PUBLISHED="${EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]:-}"
     if [ -n "$PUBLISHED" ]; then
@@ -346,94 +606,276 @@ function extra_device_group_proposed_limits() {
   echo "$LOWEST $((LOWEST - SPAN)) $ORIGIN"
 }
 
-# Writes DEVICES_CONF from the EXTRA_* maps, with the comments that make it editable by hand
-function write_devices_conf() {
-  local -r TEMPORARY="$DEVICES_CONF.new"
-  mkdir -p "$(dirname "$DEVICES_CONF")" || return 1
+# Every type has a group of its own name : one missing gets the proposed limits, disabled
+function add_missing_type_groups() {
+  local TYPE CRITICAL START ORIGIN
+  for TYPE in $EXTRA_DEVICE_TYPES; do
+    [[ " ${EXTRA_GROUP_NAMES[*]} " == *" $TYPE "* ]] && continue
+    read -r CRITICAL START ORIGIN <<< "$(extra_device_group_proposed_limits "$TYPE")"
+    EXTRA_GROUP_NAMES+=("$TYPE")
+    EXTRA_GROUP_ENABLED[$TYPE]=no; EXTRA_GROUP_START[$TYPE]=$START; EXTRA_GROUP_CRITICAL[$TYPE]=$CRITICAL
+  done
+}
+
+# Writes FILE from what is printed, whole or not at all. Usage : { ...; } | write_config_file FILE
+function write_config_file() {
+  mkdir -p "${1%/*}" || return 1
+  cat > "$1.new" && mv "$1.new" "$1"
+}
+
+# Prints "key = value  # note" lines with the keys and values in columns. Reads "key|value|note" lines
+function print_aligned_lines() {
+  local -a KEYS=() VALUES=() NOTES=()
+  local KEY VALUE NOTE KEY_WIDTH=0 VALUE_WIDTH=0 I
+  while IFS='|' read -r KEY VALUE NOTE; do
+    [ -n "$KEY" ] || continue
+    KEYS+=("$KEY"); VALUES+=("$VALUE"); NOTES+=("$NOTE")
+    (( ${#KEY} > KEY_WIDTH )) && KEY_WIDTH=${#KEY}
+    (( ${#VALUE} > VALUE_WIDTH )) && VALUE_WIDTH=${#VALUE}
+  done
+  for I in "${!KEYS[@]}"; do
+    if [ -n "${NOTES[$I]}" ]; then
+      printf '%-*s = %-*s  # %s\n' "$KEY_WIDTH" "${KEYS[$I]}" "$VALUE_WIDTH" "${VALUES[$I]}" "${NOTES[$I]}"
+    else
+      printf '%-*s = %s\n' "$KEY_WIDTH" "${KEYS[$I]}" "${VALUES[$I]}"
+    fi
+  done
+}
+
+# The lines of each section, without its heading : the /config files and saved profiles share them
+function print_fan_position_lines() {
+  local FAN
+  for FAN in $(printf '%s\n' "${!SERVER_FAN_POSITION[@]}" | sort -n); do
+    echo "fan $FAN|${SERVER_FAN_POSITION[$FAN]}|"
+  done | print_aligned_lines
+}
+
+function print_bay_lines() {
+  local AREA
+  for AREA in "${SERVER_BAY_AREAS[@]}"; do
+    echo "$AREA|${SERVER_BAYS[$AREA]}|${SERVER_BAY_NOTE[$AREA]}"
+  done | print_aligned_lines
+}
+
+function print_slot_lines() {
+  local SLOT
+  for SLOT in "${SERVER_SLOT_NAMES[@]}"; do
+    echo "slot $SLOT|${SERVER_SLOT_PORTS[$SLOT]}|${SERVER_SLOT_NOTE[$SLOT]}"
+  done | print_aligned_lines
+}
+
+function zone_name_width() {
+  local ZONE WIDTH=4
+  for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do (( ${#ZONE} > WIDTH )) && WIDTH=${#ZONE}; done
+  echo "$WIDTH"
+}
+
+function print_zone_place_lines() {
+  local ZONE PLACES
+  for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
+    PLACES=$(zone_places_text "$ZONE")
+    [ -n "$PLACES" ] && echo "$ZONE|$PLACES|${EXTRA_ZONE_NOTE[$ZONE]}"
+  done | print_aligned_lines
+}
+
+function print_zone_fans_lines() {
+  local ZONE VALUE
+  for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
+    [ -n "${EXTRA_ZONE_FANS[$ZONE]:-}" ] || continue
+    VALUE="fans ${EXTRA_ZONE_FANS[$ZONE]}"
+    [ -n "${EXTRA_ZONE_BIAS[$ZONE]:-}" ] && VALUE+=" : bias ${EXTRA_ZONE_BIAS[$ZONE]}"
+    echo "$ZONE|$VALUE|${EXTRA_ZONE_FANS_NOTE[$ZONE]}"
+  done | print_aligned_lines
+}
+
+function print_group_lines() {
+  local GROUP VALUE
+  for GROUP in "${EXTRA_GROUP_NAMES[@]}"; do
+    printf -v VALUE '%-3s %3s %3s' "${EXTRA_GROUP_ENABLED[$GROUP]:-no}" "${EXTRA_GROUP_START[$GROUP]:-}" "${EXTRA_GROUP_CRITICAL[$GROUP]:-}"
+    [ -n "${EXTRA_GROUP_MODEL[$GROUP]:-}" ] && VALUE+=" : model ${EXTRA_GROUP_MODEL[$GROUP]}"
+    echo "$GROUP|$VALUE|${EXTRA_GROUP_NOTE[$GROUP]}"
+  done | print_aligned_lines
+}
+
+function write_server_conf() {
+  local KEY
   {
     cat <<'HEADER'
 # ==================================================================================================
-#  Extra devices for the Dell iDRAC fan controller
+#  The server : where things plug in, and which places share an air lane (zones). Their fans are in
+#  fans.conf. Written from a profile (fan-setup load-profile), changed with fan-setup slot and
+#  fan-setup zone, or by hand. See it all with : fan-setup show
+#  Left and right are as you face the front of the server.
 # ==================================================================================================
-#
-#  Used only when the container runs with EXTRA_DEVICES=true.
-#
-#  How a device moves the fans : its two points are laid on the CPU fan curve,
-#
-#      start     ->  CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION  (where the curve starts)
-#      critical  ->  CPU_TEMPERATURE_THRESHOLD                              (Dell's default profile)
-#
-#  and the hottest of the CPUs and the enabled devices runs the curve. A device at or above its
-#  critical temperature hands the fans to Dell, exactly like a CPU over its threshold.
-#
-#  Editing :
-#      enabled   = yes | no             (a device can also say "group" : follow its group)
-#      start     = °C                   (a device left blank follows its group)
-#      critical  = °C                   (a device left blank follows its group)
-#
-#  Which fans : by default every device drives every fan. [zone] sections near the end of this file
-#  give a place in the server (bays, cards, CPUs) its own fans.
-#
-#  Re-scan for new or removed devices :   docker exec -it <container> fan-setup --rescan
-#  New devices are added disabled. Removed devices are kept, marked "status = missing".
-#  The container picks up changes to this file on its next check, no restart needed.
-#
+
+[server]
 HEADER
-    local GROUP ID CRITICAL START ORIGIN
-    for GROUP in $EXTRA_DEVICE_GROUPS; do
-      read -r CRITICAL START ORIGIN <<< "$(extra_device_group_proposed_limits "$GROUP")"
-      echo ""
-      echo "# --------------------------------------------------------------------------------------------------"
-      echo "#  $(extra_device_group_title "$GROUP")"
-      echo "#  Proposed : start $START °C, critical $CRITICAL °C ($ORIGIN)"
-      echo "# --------------------------------------------------------------------------------------------------"
-      echo "[group $GROUP]"
-      echo "enabled   = ${EXTRA_GROUP_ENABLED[$GROUP]:-no}"
-      echo "start     = ${EXTRA_GROUP_START[$GROUP]:-$START}"
-      echo "critical  = ${EXTRA_GROUP_CRITICAL[$GROUP]:-$CRITICAL}"
-      for ID in "${EXTRA_DEVICE_IDS[@]}"; do
-        [ "${EXTRA_DEVICE_GROUP[$ID]}" == "$GROUP" ] || continue
-        echo ""
-        echo "[device $ID]"
-        echo "name                = ${EXTRA_DEVICE_NAME[$ID]}"
-        echo "model               = ${EXTRA_DEVICE_MODEL[$ID]}"
-        echo "group               = $GROUP"
-        echo "source              = ${EXTRA_DEVICE_SOURCE[$ID]}"
-        echo "enabled             = ${EXTRA_DEVICE_ENABLED[$ID]:-group}"
-        echo "start               = ${EXTRA_DEVICE_START[$ID]:-}"
-        echo "critical            = ${EXTRA_DEVICE_CRITICAL[$ID]:-}"
-        echo "published_critical  = ${EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]:-}   # what the device itself reports, if anything"
-        echo "status              = ${EXTRA_DEVICE_STATUS[$ID]:-present}"
-        if [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ]; then
-          echo "bay                 = ${EXTRA_DEVICE_BAY[$ID]}   # the bay its SAS controller reports, for [zone] bays"
-        fi
-      done
+    for KEY in profile model fans; do
+      [ -n "${SERVER_SETTING[$KEY]:-}" ] && printf '%-7s = %s\n' "$KEY" "${SERVER_SETTING[$KEY]}"
     done
-    write_fan_zones_section
-    write_fan_test_section
-  } > "$TEMPORARY" && mv "$TEMPORARY" "$DEVICES_CONF"
+    if (( ${#SERVER_FAN_POSITION[@]} > 0 )); then
+      printf '\n[fans]       # where each fan sits, numbered as the iDRAC numbers them\n'
+      print_fan_position_lines
+    fi
+    printf '\n[bays]       # drive bays, numbered as the SAS controller reports them\n'
+    print_bay_lines
+    printf '\n[slots]      # PCIe slots, by the CPU port each one hangs off (fan-setup show slots)\n'
+    print_slot_lines
+    printf '\n[zones]      # places sharing an air lane : bays, slots, CPUs, or a device by name\n'
+    print_zone_place_lines
+  } | write_config_file "$SERVER_CONF"
 }
 
-# Discovery merged into DEVICES_CONF : new devices added (disabled through their group's default),
-# devices no longer found marked missing, everything the user set kept. Prints what changed
+function write_groups_conf() {
+  {
+    cat <<'HEADER'
+# ==================================================================================================
+#  Groups : how hot each group of devices may get. One line per group :
+#
+#      name = use start critical [: model <model name, * matches anything>]
+#
+#  use       yes : the group's devices raise the fans. no : they are only watched
+#  start     °C where they start raising the fans (like the CPU curve's start)
+#  critical  °C where the fans go to Dell's own profile
+#  model     new devices of that model join this group on a rescan
+#
+#  Every device starts in the group named after its type (hdd, nvme, gpu, other). Change groups with :
+#      fan-setup group <name> yes 40 55        fan-setup move <device or bay N> to <group>
+# ==================================================================================================
+
+[groups]
+HEADER
+    print_group_lines
+  } | write_config_file "$GROUPS_CONF"
+}
+
+function write_fans_conf() {
+  {
+    cat <<'HEADER'
+# ==================================================================================================
+#  Fans : which fans each zone of server.conf drives. One line per zone :
+#
+#      zone = fans <numbers> [: bias <points>]
+#
+#  The hottest thing in a zone raises only the zone's fans ; anything in no zone raises every fan.
+#  bias : extra points on the zone's fans while everything is cool, fading out half way up the curve.
+#  Fans are numbered as the iDRAC numbers them. A fan in two zones runs at the faster of the two.
+#  Change them with : fan-setup zone <name> fans 1 2      fan-setup zone <name> bias 10
+#  Find which fans cool what with : docker exec -d <container> fan-test map
+# ==================================================================================================
+
+[zones]
+HEADER
+    print_zone_fans_lines
+  } | write_config_file "$FANS_CONF"
+}
+
+# Devices sorted by type, then bay, then name
+function sorted_device_ids() {
+  local ID TYPE ORDER=0 RANK
+  for TYPE in $EXTRA_DEVICE_TYPES; do
+    for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+      [ "${EXTRA_DEVICE_TYPE[$ID]}" == "$TYPE" ] || continue
+      RANK=${EXTRA_DEVICE_BAY[$ID]:-999}
+      printf '%d %04d %s\t%s\n' "$ORDER" "$RANK" "${EXTRA_DEVICE_NAME[$ID]}" "$ID"
+    done
+    ORDER=$((ORDER + 1))
+  done | sort | cut -f2
+}
+
+function write_devices_list() {
+  local ID OWN NAME_WIDTH=4 ID_WIDTH=2 MODEL_WIDTH=5
+  for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+    (( ${#EXTRA_DEVICE_NAME[$ID]} > NAME_WIDTH )) && NAME_WIDTH=${#EXTRA_DEVICE_NAME[$ID]}
+    (( ${#ID} > ID_WIDTH )) && ID_WIDTH=${#ID}
+    (( ${#EXTRA_DEVICE_MODEL[$ID]} > MODEL_WIDTH )) && MODEL_WIDTH=${#EXTRA_DEVICE_MODEL[$ID]}
+  done
+  {
+    cat <<'HEADER'
+# ==================================================================================================
+#  Devices this container found, one per line. Written by fan-setup ; the settings are in groups.conf,
+#  server.conf and fans.conf.
+#
+#  name      what Unraid (or the system) calls it
+#  type      hdd, nvme, gpu or other : what the device is
+#  group     whose limits it follows (groups.conf). Change it with : fan-setup move <name> to <group>
+#  bay       the drive bay its SAS controller reports
+#  port      the CPU port a card hangs off : server.conf [slots] names it
+#  limit     the critical temperature the device itself publishes, if any
+#  status    present, or missing (no longer found : an enabled missing device raises the fans)
+#  own       settings for this device alone, instead of its group's : enabled=no start=38 critical=50
+#  id, model, source   how the controller finds the device again
+#
+#  Find new devices, mark removed ones missing :  fan-setup rescan   (your "own" settings are kept)
+# ==================================================================================================
+HEADER
+    printf '# %-*s | %-5s | %-8s | %3s | %-12s | %5s | %-7s | %-16s | %-*s | %-*s | %s\n' \
+      "$((NAME_WIDTH - 2))" "name" type group bay port limit status own "$ID_WIDTH" id "$MODEL_WIDTH" model source
+    for ID in $(sorted_device_ids); do
+      OWN=""
+      [ -n "${EXTRA_DEVICE_ENABLED[$ID]:-}" ] && [ "${EXTRA_DEVICE_ENABLED[$ID]}" != group ] && OWN="enabled=${EXTRA_DEVICE_ENABLED[$ID]}"
+      [ -n "${EXTRA_DEVICE_START[$ID]:-}" ] && OWN+="${OWN:+ }start=${EXTRA_DEVICE_START[$ID]}"
+      [ -n "${EXTRA_DEVICE_CRITICAL[$ID]:-}" ] && OWN+="${OWN:+ }critical=${EXTRA_DEVICE_CRITICAL[$ID]}"
+      printf '%-*s | %-5s | %-8s | %3s | %-12s | %5s | %-7s | %-16s | %-*s | %-*s | %s\n' \
+        "$NAME_WIDTH" "${EXTRA_DEVICE_NAME[$ID]}" "${EXTRA_DEVICE_TYPE[$ID]}" "${EXTRA_DEVICE_GROUP[$ID]}" \
+        "${EXTRA_DEVICE_BAY[$ID]:-}" "${EXTRA_DEVICE_PORT[$ID]:-}" "${EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]:-}" \
+        "${EXTRA_DEVICE_STATUS[$ID]:-present}" "$OWN" "$ID_WIDTH" "$ID" "$MODEL_WIDTH" "${EXTRA_DEVICE_MODEL[$ID]}" \
+        "${EXTRA_DEVICE_SOURCE[$ID]}"
+    done
+  } | write_config_file "$DEVICES_LIST"
+}
+
+function write_fan_test_state() {
+  local FAN
+  {
+    cat <<'HEADER'
+# A fan test, written by fan-test and read by the controller on its next check. Start and stop one with :
+#     docker exec <container> fan-test on fan 4 +20 for 30     (minutes : 30 if left out, 240 at most)
+#     docker exec <container> fan-test off
+# fan N = +X adds X points to what fan N gets, fan N = X holds it at X%. It ends on its own at "ends"
+# (seconds since 1970). A device at its critical temperature or a hot CPU still hands the fans to Dell.
+HEADER
+    echo "enabled = $FAN_TEST_ENABLED"
+    echo "ends    = $FAN_TEST_ENDS"
+    for FAN in $(printf '%s\n' "${!FAN_TEST_FANS[@]}" | sort -n); do
+      echo "fan $FAN = ${FAN_TEST_FANS[$FAN]}"
+    done
+  } | write_config_file "$FAN_TEST_STATE"
+}
+
+# Writes everything fan-setup changes : the four files that are not the test
+function write_fan_config() {
+  add_missing_type_groups
+  write_server_conf && write_groups_conf && write_fans_conf && write_devices_list
+}
+
+# Discovery merged into devices.list : new devices added (in the group whose model they match, or the
+# one named after their type), devices no longer found marked missing, everything set by hand kept.
+# Prints what changed
 function rescan_extra_devices() {
-  load_devices_conf || true
+  load_fan_config || true
   local -A FOUND=()
-  local ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY
-  while IFS='|' read -r ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY; do
+  local ID TYPE NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY PORT GROUP
+  while IFS='|' read -r ID TYPE NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY PORT; do
     [ -n "$ID" ] || continue
     FOUND[$ID]=1
-    if [ -z "${EXTRA_DEVICE_GROUP[$ID]:-}" ]; then
+    if [ -z "${EXTRA_DEVICE_TYPE[$ID]:-}" ]; then
       EXTRA_DEVICE_IDS+=("$ID")
-      EXTRA_DEVICE_GROUP[$ID]=$GROUP
-      echo "added   $ID ($NAME, $GROUP)"
+      EXTRA_DEVICE_TYPE[$ID]=$TYPE
+      EXTRA_DEVICE_GROUP[$ID]=$TYPE
+      for GROUP in "${EXTRA_GROUP_NAMES[@]}"; do
+        # shellcheck disable=SC2053 # the group's model is a pattern
+        [ -n "${EXTRA_GROUP_MODEL[$GROUP]:-}" ] && [[ "$MODEL" == ${EXTRA_GROUP_MODEL[$GROUP]} ]] && { EXTRA_DEVICE_GROUP[$ID]=$GROUP; break; }
+      done
+      echo "added   $ID ($NAME, ${EXTRA_DEVICE_GROUP[$ID]})"
     elif [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" != present ]; then
       echo "back    $ID ($NAME)"
     fi
     EXTRA_DEVICE_NAME[$ID]=$NAME; EXTRA_DEVICE_MODEL[$ID]=$MODEL; EXTRA_DEVICE_SOURCE[$ID]=$SOURCE
     EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]=$CRITICAL; EXTRA_DEVICE_STATUS[$ID]=present
-    # The bay is where the drive is now : a drive moved to another bay moves to that bay's zone
+    # Where it is now : a drive or card moved elsewhere moves to that place's zone
     EXTRA_DEVICE_BAY[$ID]=$BAY
+    EXTRA_DEVICE_PORT[$ID]=$PORT
   done <<< "$(discover_extra_devices)"
   for ID in "${EXTRA_DEVICE_IDS[@]}"; do
     if [ -z "${FOUND[$ID]:-}" ] && [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ]; then
@@ -441,7 +883,52 @@ function rescan_extra_devices() {
       echo "missing $ID (${EXTRA_DEVICE_NAME[$ID]})"
     fi
   done
-  write_devices_conf
+  write_fan_config
+}
+
+# The single devices.conf of earlier versions, turned into the five files once : same devices, same
+# limits, same zones, so the fans run exactly as before. The old file is kept as devices.conf.converted.
+# Prints what it did, nothing when there was nothing to do
+function convert_devices_conf() {
+  [ -r "$DEVICES_CONF" ] && [ ! -e "$DEVICES_LIST" ] || return 0
+  clear_fan_config
+  local SECTION KEY VALUE NOTE KIND NAME
+  while IFS='|' read -r SECTION KEY VALUE NOTE; do
+    KIND=${SECTION%% *}; NAME=$(trimmed "${SECTION#* }")
+    [ "$KIND" == group ] && { [[ " ${EXTRA_GROUP_NAMES[*]} " == *" $NAME "* ]] || EXTRA_GROUP_NAMES+=("$NAME"); }
+    [ "$KIND" == zone ] && add_zone_name "$NAME"
+    case "$KIND:$KEY" in
+      group:enabled) EXTRA_GROUP_ENABLED[$NAME]=$VALUE ;;
+      group:start) EXTRA_GROUP_START[$NAME]=$VALUE ;;
+      group:critical) EXTRA_GROUP_CRITICAL[$NAME]=$VALUE ;;
+      device:name) EXTRA_DEVICE_IDS+=("$NAME"); EXTRA_DEVICE_NAME[$NAME]=$VALUE ;;
+      device:group) EXTRA_DEVICE_TYPE[$NAME]=$VALUE; EXTRA_DEVICE_GROUP[$NAME]=$VALUE ;;
+      device:model) EXTRA_DEVICE_MODEL[$NAME]=$VALUE ;;
+      device:source) EXTRA_DEVICE_SOURCE[$NAME]=$VALUE ;;
+      device:enabled) [ "$VALUE" == group ] || EXTRA_DEVICE_ENABLED[$NAME]=$VALUE ;;
+      device:start) EXTRA_DEVICE_START[$NAME]=$VALUE ;;
+      device:critical) EXTRA_DEVICE_CRITICAL[$NAME]=$VALUE ;;
+      device:published_critical) EXTRA_DEVICE_PUBLISHED_CRITICAL[$NAME]=$VALUE ;;
+      device:status) EXTRA_DEVICE_STATUS[$NAME]=$VALUE ;;
+      device:bay) EXTRA_DEVICE_BAY[$NAME]=$VALUE ;;
+      zone:fans) EXTRA_ZONE_FANS[$NAME]=$VALUE ;;
+      zone:bays) EXTRA_ZONE_BAYS[$NAME]=$VALUE ;;
+      zone:devices) EXTRA_ZONE_DEVICES[$NAME]=$VALUE ;;
+      zone:cpus) EXTRA_ZONE_CPUS[$NAME]=$VALUE ;;
+      zone:bias) EXTRA_ZONE_BIAS[$NAME]=$VALUE ;;
+      test:enabled) FAN_TEST_ENABLED=$VALUE ;;
+      test:ends) FAN_TEST_ENDS=$VALUE ;;
+      test:fan\ *) FAN_TEST_FANS[${KEY#fan }]=$VALUE ;;
+    esac
+  done <<< "$(read_config_lines "$DEVICES_CONF")"
+  # The old file did not record which port a card hangs off : discovery does
+  local ID TYPE PORT REST
+  while IFS='|' read -r ID TYPE REST; do
+    PORT=${REST##*|}
+    [ -n "${EXTRA_DEVICE_NAME[$ID]:-}" ] && EXTRA_DEVICE_PORT[$ID]=$PORT
+  done <<< "$(discover_extra_devices)"
+  write_fan_config && write_fan_test_state && mv "$DEVICES_CONF" "$DEVICES_CONF.converted" || return 1
+  echo "Converted $DEVICES_CONF into server.conf, groups.conf, fans.conf, devices.list and test.state (the old file is kept as devices.conf.converted)"
 }
 
 # --- the monitoring loop --------------------------------------------------------------------------
@@ -485,7 +972,7 @@ EXTRA_DEVICES_DRIVING=""
 EXTRA_DEVICES_PREVIOUS_DRIVING=""
 EXTRA_DEVICES_PREVIOUS_MISSING=""
 
-# Called once per monitoring cycle : reloads DEVICES_CONF when it changed, then reads every enabled
+# Called once per monitoring cycle : reloads the settings files when one changed, then reads every enabled
 # device. Leaves EXTRA_DEVICES_CRITICAL (label/temperature pairs), EXTRA_DEVICES_MISSING (names) and
 # EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE (with the name in EXTRA_DEVICES_HOTTEST_NAME) for what drives
 # every fan, FAN_ZONE_LIVE (with FAN_ZONE_LIVE_NAME) for what sits in a fan zone
@@ -498,12 +985,13 @@ function refresh_extra_devices() {
   FAN_ZONE_LIVE=()
   FAN_ZONE_LIVE_NAME=()
   is_extra_devices_enabled || return 0
-  if [ "$(stat -c %Y "$DEVICES_CONF" 2>/dev/null)" != "${DEVICES_CONF_LOADED_MTIME:-}" ]; then
-    load_devices_conf || return 0
+  if [ "$(fan_config_signature)" != "${FAN_CONFIG_LOADED_SIGNATURE:-}" ]; then
+    load_fan_config || return 0
+    print_fan_config_problems
   fi
   read_fan_test
   resolve_fan_zones
-  local ID ENABLED START CRITICAL TEMPERATURE PLACED GROUP ZONE
+  local ID ENABLED START CRITICAL TEMPERATURE PLACED TYPE ZONE
   local -r CPU_START="$CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" CPU_CRITICAL="$CPU_TEMPERATURE_THRESHOLD"
   local -A TABLE_HOTTEST=() TABLE_HOTTEST_NAME=() TABLE_IDLE=()
   EXTRA_DEVICES_STATUS_ROWS=()
@@ -513,14 +1001,15 @@ function refresh_extra_devices() {
     TEMPERATURE=$(read_extra_device_temperature "$ID")
     # For STATUS_PAGE : every device this loop looks at, as "name|group|temperature|enabled|start|critical"
     EXTRA_DEVICES_STATUS_ROWS+=("${EXTRA_DEVICE_NAME[$ID]}|${EXTRA_DEVICE_GROUP[$ID]}|$TEMPERATURE|$ENABLED|$START|$CRITICAL")
-    # The table shows every present device, enabled or not : it is a temperature column like Inlet
-    GROUP="${EXTRA_DEVICE_GROUP[$ID]}"
+    # The table shows every present device, enabled or not, one column per type : it is a temperature
+    # column like Inlet
+    TYPE="${EXTRA_DEVICE_TYPE[$ID]}"
     if [ "$TEMPERATURE" == idle ]; then
-      TABLE_IDLE[$GROUP]=1
-    elif [ -n "$TEMPERATURE" ] && { [ -z "${TABLE_HOTTEST[$GROUP]:-}" ] || (( TEMPERATURE > TABLE_HOTTEST[$GROUP] )); }; then
-      TABLE_HOTTEST[$GROUP]=$TEMPERATURE
+      TABLE_IDLE[$TYPE]=1
+    elif [ -n "$TEMPERATURE" ] && { [ -z "${TABLE_HOTTEST[$TYPE]:-}" ] || (( TEMPERATURE > TABLE_HOTTEST[$TYPE] )); }; then
+      TABLE_HOTTEST[$TYPE]=$TEMPERATURE
       # "i915 (0000:84:00.0)" reads as "i915" : the address is in fan-setup --list
-      TABLE_HOTTEST_NAME[$GROUP]="${EXTRA_DEVICE_NAME[$ID]%% (*}"
+      TABLE_HOTTEST_NAME[$TYPE]="${EXTRA_DEVICE_NAME[$ID]%% (*}"
     fi
     [ "$ENABLED" == yes ] || continue
     if ! [[ "$START" =~ ^[0-9]+$ && "$CRITICAL" =~ ^[0-9]+$ ]] || (( START >= CRITICAL )); then continue; fi
@@ -550,17 +1039,17 @@ function refresh_extra_devices() {
       EXTRA_DEVICES_HOTTEST_NAME="${EXTRA_DEVICE_NAME[$ID]} ${TEMPERATURE}°C"
     fi
   done
-  # One cell per column of the heading : the group's hottest device, "spun down" when all of it is, "-"
-  # when nothing could be read
+  # One cell per column of the heading : the type's hottest device, "spun down" when all of them are,
+  # "-" when nothing could be read
   local WIDTH CELL
   EXTRA_DEVICES_TABLE_CELLS=""
-  for GROUP in $EXTRA_DEVICES_TABLE_GROUPS; do
-    WIDTH=${EXTRA_DEVICES_TABLE_NAME_WIDTH[$GROUP]}
-    if [ -n "${TABLE_HOTTEST[$GROUP]:-}" ]; then
+  for TYPE in $EXTRA_DEVICES_TABLE_GROUPS; do
+    WIDTH=${EXTRA_DEVICES_TABLE_NAME_WIDTH[$TYPE]}
+    if [ -n "${TABLE_HOTTEST[$TYPE]:-}" ]; then
       # The number is padded apart from "°C" : "°" is two bytes in the container's POSIX locale
-      printf -v CELL '  %*s %3s' "$WIDTH" "${TABLE_HOTTEST_NAME[$GROUP]:0:$WIDTH}" "${TABLE_HOTTEST[$GROUP]}"
+      printf -v CELL '  %*s %3s' "$WIDTH" "${TABLE_HOTTEST_NAME[$TYPE]:0:$WIDTH}" "${TABLE_HOTTEST[$TYPE]}"
       CELL+="°C"
-    elif [ -n "${TABLE_IDLE[$GROUP]:-}" ]; then
+    elif [ -n "${TABLE_IDLE[$TYPE]:-}" ]; then
       printf -v CELL '  %*s' "$((WIDTH + 6))" "spun down"
     else
       printf -v CELL '  %*s' "$((WIDTH + 6))" "-"
@@ -576,7 +1065,7 @@ function refresh_extra_devices() {
   fi
 }
 
-# The columns the table gains after Exhaust : one per group that has devices, sized once at startup for
+# The columns the table gains after Exhaust : one per type that has devices, sized once at startup for
 # its longest device name. Empty when the feature is off, so the table is then exactly the stock one
 EXTRA_DEVICES_TABLE_GROUPS=""
 EXTRA_DEVICES_TABLE_HEADING=""
@@ -586,10 +1075,10 @@ function build_extra_devices_table_heading() {
   local GROUP ID NAME WIDTH HEADING
   EXTRA_DEVICES_TABLE_GROUPS=""
   EXTRA_DEVICES_TABLE_HEADING=""
-  for GROUP in $EXTRA_DEVICE_GROUPS; do
+  for GROUP in $EXTRA_DEVICE_TYPES; do
     WIDTH=0
     for ID in "${EXTRA_DEVICE_IDS[@]}"; do
-      [ "${EXTRA_DEVICE_GROUP[$ID]}" == "$GROUP" ] || continue
+      [ "${EXTRA_DEVICE_TYPE[$ID]}" == "$GROUP" ] || continue
       NAME="${EXTRA_DEVICE_NAME[$ID]%% (*}"
       (( ${#NAME} > WIDTH )) && WIDTH=${#NAME}
     done
@@ -622,6 +1111,7 @@ function compute_temperature_for_the_fan_curve() {
   EXTRA_DEVICES_DRIVING=""
   FAN_ZONE_SPEED=()
   FAN_ZONES_DRIVING=""
+  FAN_ZONES_DRIVING_KEY=""
   FAN_ZONE_HOTTEST_TEMPERATURE=""
   is_extra_devices_enabled || return 0
   if $FAN_ZONES_ACTIVE && (( ${#CPU_ZONES[@]} > 0 )); then
@@ -689,14 +1179,15 @@ function compute_extra_devices_comment() {
       COMMENT="All device temperatures can be read again."
     fi
   else
-    if [ "$EXTRA_DEVICES_DRIVING" != "$EXTRA_DEVICES_PREVIOUS_DRIVING" ]; then
+    # Compared by name only ("flex1 46°C" as "flex1") : a degree up or down is not news
+    if [ "${EXTRA_DEVICES_DRIVING% *}" != "${EXTRA_DEVICES_PREVIOUS_DRIVING% *}" ]; then
       if [ -n "$EXTRA_DEVICES_DRIVING" ]; then
         COMMENT="$EXTRA_DEVICES_DRIVING is the hottest relative to its limits, it drives the fan curve."
       else
         COMMENT="The CPUs drive the fan curve again."
       fi
     fi
-    if [ "$FAN_ZONES_DRIVING" != "$FAN_ZONES_PREVIOUS_DRIVING" ]; then
+    if [ "$FAN_ZONES_DRIVING_KEY" != "$FAN_ZONES_PREVIOUS_DRIVING" ]; then
       if [ -n "$FAN_ZONES_DRIVING" ]; then
         COMMENT+="${COMMENT:+ }$FAN_ZONES_DRIVING."
       else
@@ -722,14 +1213,14 @@ function compute_extra_devices_comment() {
   if ! $CONTROLLER_HAS_NEWS; then
     EXTRA_DEVICES_PREVIOUS_MISSING=$MISSING
     EXTRA_DEVICES_PREVIOUS_DRIVING=$EXTRA_DEVICES_DRIVING
-    FAN_ZONES_PREVIOUS_DRIVING=$FAN_ZONES_DRIVING
+    FAN_ZONES_PREVIOUS_DRIVING=$FAN_ZONES_DRIVING_KEY
     FAN_ZONE_PREVIOUS_PROBLEMS_TEXT=$FAN_ZONE_PROBLEMS_TEXT
   fi
   # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
   EXTRA_DEVICES_COMMENT=$COMMENT
 }
 
-# The startup lines : first start writes DEVICES_CONF, every start says what is enabled
+# The startup lines : the first start finds the devices, every start says which groups drive the fans
 function start_extra_devices() {
   if ! is_extra_devices_enabled; then
     echo "Extra devices: Disabled"
@@ -744,24 +1235,40 @@ function start_extra_devices() {
     [[ "${FAN_SPEED_BIAS:-0}" == "0" ]] || echo "Fan speed bias: Ignored, it needs extra devices"
     return 0
   fi
-  if [ ! -r "$DEVICES_CONF" ]; then
-    echo "Extra devices: first start, discovering devices into $DEVICES_CONF"
+  convert_devices_conf | sed 's/^/Extra devices: /'
+  if [ ! -r "$DEVICES_LIST" ]; then
+    echo "Extra devices: first start, discovering devices into $FAN_CONFIG_DIRECTORY"
     rescan_extra_devices | sed 's/^/  /'
   fi
-  if ! load_devices_conf; then
-    echo "Extra devices: Enabled, but $DEVICES_CONF could not be read or written ; only the CPUs drive the fans"
+  if ! load_fan_config; then
+    echo "Extra devices: Enabled, but $DEVICES_LIST could not be read or written ; only the CPUs drive the fans"
     return 0
   fi
-  local ID ENABLED START CRITICAL COUNT=0
   build_extra_devices_table_heading
-  echo "Extra devices: Enabled ($DEVICES_CONF)"
-  for ID in "${EXTRA_DEVICE_IDS[@]}"; do
-    IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
-    [ "$ENABLED" == yes ] || continue
-    echo "  ${EXTRA_DEVICE_NAME[$ID]} ($ID): start ${START}°C, critical ${CRITICAL}°C"
+  echo "Extra devices: Enabled ($FAN_CONFIG_DIRECTORY)"
+  print_fan_config_problems
+  # One line per group that drives the fans, and one per device with settings of its own
+  local ID GROUP ENABLED START CRITICAL MEMBERS COUNT=0
+  for GROUP in "${EXTRA_GROUP_NAMES[@]}"; do
+    MEMBERS=""
+    for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+      [ "$(extra_device_limits_group "$ID")" == "$GROUP" ] || continue
+      [ -z "${EXTRA_DEVICE_ENABLED[$ID]:-}${EXTRA_DEVICE_START[$ID]:-}${EXTRA_DEVICE_CRITICAL[$ID]:-}" ] || continue
+      IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
+      [ "$ENABLED" == yes ] && MEMBERS+="${MEMBERS:+ }${EXTRA_DEVICE_NAME[$ID]%% (*}"
+    done
+    [ -n "$MEMBERS" ] || continue
+    echo "  $GROUP: start ${EXTRA_GROUP_START[$GROUP]}°C, critical ${EXTRA_GROUP_CRITICAL[$GROUP]}°C: $MEMBERS"
     COUNT=$((COUNT + 1))
   done
-  (( COUNT > 0 )) || echo "  none enabled yet : run \"fan-setup\" in the container, or edit $DEVICES_CONF"
+  for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+    [ -n "${EXTRA_DEVICE_ENABLED[$ID]:-}${EXTRA_DEVICE_START[$ID]:-}${EXTRA_DEVICE_CRITICAL[$ID]:-}" ] || continue
+    IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
+    [ "$ENABLED" == yes ] || continue
+    echo "  ${EXTRA_DEVICE_NAME[$ID]} (own settings): start ${START}°C, critical ${CRITICAL}°C"
+    COUNT=$((COUNT + 1))
+  done
+  (( COUNT > 0 )) || echo "  none enabled yet : run \"fan-setup\" in the container, or edit $GROUPS_CONF"
   if ! $LINE_INTERPOLATION_ENABLED; then
     echo "  Note: HIGH_FAN_SPEED is not set, so devices can only hand the fans to Dell at their critical temperature"
   fi
@@ -860,7 +1367,7 @@ function fade_fan_speed_bias() {
 
 # --- fan test -------------------------------------------------------------------------------------
 # A short manual test on top of everything above : single fans nudged ("fan 4 = +20") or held ("fan 4 =
-# 70") until a time limit, then back to normal on its own. Kept in DEVICES_CONF's [test] section, so it
+# 70") until a time limit, then back to normal on its own. Kept in test.state, so it
 # is set while the controller runs and read on its next check :
 #
 #   docker exec <container> fan-test on fan 4 +20 for 30     docker exec <container> fan-test off
@@ -898,29 +1405,8 @@ function describe_fan_test() {
   echo "$TEXT"
 }
 
-# The [test] section as write_devices_conf() writes it
-function write_fan_test_section() {
-  local FAN
-  cat <<'TEST'
-
-# --------------------------------------------------------------------------------------------------
-#  Test : nudge or hold single fans for a while, on top of the curve and the bias
-#      docker exec <container> fan-test on fan 4 +20 for 30     (minutes, 30 if left out, 240 at most)
-#      docker exec <container> fan-test off
-#  fan N = +X adds X points to what fan N gets, fan N = X holds it at X%. It ends on its own at "ends"
-#  (seconds since 1970). A device at its critical temperature or a hot CPU still hands the fans to Dell
-# --------------------------------------------------------------------------------------------------
-[test]
-TEST
-  echo "enabled = $FAN_TEST_ENABLED"
-  echo "ends    = $FAN_TEST_ENDS"
-  for FAN in $(printf '%s\n' "${!FAN_TEST_FANS[@]}" | sort -n); do
-    echo "fan $FAN = ${FAN_TEST_FANS[$FAN]}"
-  done
-}
-
-# Called each check, after DEVICES_CONF is loaded : sets FAN_TEST_ACTIVE, FAN_TEST_CHANGES, FAN_TEST_TEXT
-# and FAN_TEST_MINUTES_LEFT. A test past its end is switched off in DEVICES_CONF, so a restart does not
+# Called each check, after the settings are loaded : sets FAN_TEST_ACTIVE, FAN_TEST_CHANGES, FAN_TEST_TEXT
+# and FAN_TEST_MINUTES_LEFT. A test past its end is switched off in test.state, so a restart does not
 # bring it back ; one switched on by hand without an end gets the default length
 function read_fan_test() {
   local -r WAS_ACTIVE=$FAN_TEST_ACTIVE
@@ -933,11 +1419,11 @@ function read_fan_test() {
   NOW=$(extra_devices_now)
   if ! [[ "$FAN_TEST_ENDS" =~ ^[0-9]+$ ]]; then
     FAN_TEST_ENDS=$(( NOW + FAN_TEST_DEFAULT_MINUTES * 60 ))
-    write_devices_conf
+    write_fan_test_state
   fi
   if (( NOW >= FAN_TEST_ENDS )); then
     FAN_TEST_ENABLED=no
-    write_devices_conf
+    write_fan_test_state
     $WAS_ACTIVE && FAN_TEST_JUST_ENDED=true
     return 0
   fi
@@ -964,15 +1450,15 @@ function read_fan_test() {
 }
 
 # --- fan zones ------------------------------------------------------------------------------------
-# Where a part sits decides which fans cool it. A [zone <name>] section in DEVICES_CONF names some fans and
-# what sits in front of them :
+# Where a part sits decides which fans cool it. A zone is a place, in server.conf, and its fans, in
+# fans.conf :
 #
-#   [zone rear-left]
-#   fans    = 1 2          the zone's fans, numbered as the iDRAC lists them (fan 1 is the first)
-#   bays    = 12 13        drives, by the bay their SAS controller reports ("bay" in each [device])
-#   devices = cache        anything else, by its name in DEVICES_CONF (or its id)
-#   cpus    = 1            CPUs, by number
-#   bias    = 10           optional : points these fans get at low speed, as FAN_SPEED_BIAS, instead of it
+#   server.conf  [zones]  rear-left = bays 12 13, slot 6, cpu 1, cache
+#                         drives by bay, cards by slot (the CPU port in [slots]), CPUs by number,
+#                         anything else by its name in devices.list
+#   fans.conf    [zones]  rear-left = fans 1 2 : bias 10
+#                         the fans, numbered as the iDRAC lists them, and optionally points these fans
+#                         get at low speed, as FAN_SPEED_BIAS, instead of it
 #
 # Each zone's hottest member is placed on the curve the same way as any device (its group's start and
 # critical) and asks for that speed on the zone's fans. Every fan runs at the highest of the curve and of
@@ -983,6 +1469,7 @@ function read_fan_test() {
 readonly MAXIMUM_FAN_SPEED_GAP=30
 FAN_ZONES_ACTIVE=false
 FAN_ZONES_DRIVING=""
+FAN_ZONES_DRIVING_KEY=""
 FAN_ZONES_PREVIOUS_DRIVING=""
 FAN_ZONE_PROBLEMS_TEXT=""
 FAN_ZONE_PREVIOUS_PROBLEMS_TEXT=""
@@ -1019,7 +1506,7 @@ function why_fan_zones_are_off() {
   fi
 }
 
-# Called each check, after DEVICES_CONF is loaded : turns the [zone] sections into FAN_ZONE_FANS_OF and
+# Called each check, after the settings are loaded : turns the zones into FAN_ZONE_FANS_OF and
 # FAN_ZONE_BIAS (per zone), EXTRA_DEVICE_ZONES (per device id) and CPU_ZONES (per CPU number), and sets
 # FAN_ZONES_ACTIVE. What is wrong in a zone is left out of it and listed in FAN_ZONE_PROBLEMS_TEXT
 function resolve_fan_zones() {
@@ -1031,7 +1518,7 @@ function resolve_fan_zones() {
   FAN_ZONE_PROBLEMS_TEXT=""
   (( ${#EXTRA_ZONE_NAMES[@]} > 0 )) || return 0
   [ -z "$(why_fan_zones_are_off)" ] || return 0
-  local ZONE N FANS BAYS ID NAME WORD PROBLEMS=""
+  local ZONE N FANS BAYS PORTS SLOT ID NAME WORD PROBLEMS=""
   # Before the first check the CPUs are not counted yet : any CPU number is taken then
   local -r CPU_COUNT=${#DETECTED_CPU_TEMPERATURES[@]}
   for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
@@ -1044,22 +1531,30 @@ function resolve_fan_zones() {
       fi
     done
     if [ -z "$FANS" ]; then
-      PROBLEMS+="${PROBLEMS:+, }$ZONE has no fans this server has, its members drive every fan"
+      if [ -z "${EXTRA_ZONE_FANS[$ZONE]:-}" ]; then
+        PROBLEMS+="${PROBLEMS:+, }$ZONE has no fans in fans.conf, its members drive every fan"
+      else
+        PROBLEMS+="${PROBLEMS:+, }$ZONE has no fans this server has, its members drive every fan"
+      fi
       continue
     fi
     FAN_ZONE_FANS_OF[$ZONE]=$FANS
-    if [ -n "${EXTRA_ZONE_BIAS[$ZONE]:-}" ]; then
-      if [[ "${EXTRA_ZONE_BIAS[$ZONE]}" =~ ^[0-9]+$ ]] && (( 10#${EXTRA_ZONE_BIAS[$ZONE]} <= MAXIMUM_FAN_SPEED_BIAS )); then
-        FAN_ZONE_BIAS[$ZONE]=$((10#${EXTRA_ZONE_BIAS[$ZONE]}))
-      else
-        PROBLEMS+="${PROBLEMS:+, }$ZONE bias must be 0 to $MAXIMUM_FAN_SPEED_BIAS"
-      fi
-    fi
+    # load_fan_config() has checked the bias
+    [ -n "${EXTRA_ZONE_BIAS[$ZONE]:-}" ] && FAN_ZONE_BIAS[$ZONE]=$((10#${EXTRA_ZONE_BIAS[$ZONE]}))
     BAYS=" $(zone_numbers "${EXTRA_ZONE_BAYS[$ZONE]:-}" | tr '\n' ' ') "
+    PORTS=" "
+    for SLOT in ${EXTRA_ZONE_SLOTS[$ZONE]:-}; do
+      if [ -n "${SERVER_SLOT_PORTS[$SLOT]:-}" ]; then
+        PORTS+="${SERVER_SLOT_PORTS[$SLOT]} "
+      else
+        PROBLEMS+="${PROBLEMS:+, }$ZONE names slot $SLOT, which server.conf [slots] does not"
+      fi
+    done
     for ID in "${EXTRA_DEVICE_IDS[@]}"; do
       NAME="${EXTRA_DEVICE_NAME[$ID]%% (*}"
       if [[ " ${EXTRA_ZONE_DEVICES[$ZONE]:-} " == *" $NAME "* || " ${EXTRA_ZONE_DEVICES[$ZONE]:-} " == *" $ID "* ]] || \
-        { [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ] && [[ "$BAYS" == *" ${EXTRA_DEVICE_BAY[$ID]} "* ]]; }; then
+        { [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ] && [[ "$BAYS" == *" ${EXTRA_DEVICE_BAY[$ID]} "* ]]; } || \
+        { [ -n "${EXTRA_DEVICE_PORT[$ID]:-}" ] && [[ "$PORTS" == *" ${EXTRA_DEVICE_PORT[$ID]} "* ]]; }; then
         EXTRA_DEVICE_ZONES[$ID]+="${EXTRA_DEVICE_ZONES[$ID]:+ }$ZONE"
       fi
     done
@@ -1103,7 +1598,7 @@ function compute_fan_zone_speeds() {
   local EVERY_FAN
   EVERY_FAN=$(compute_interpolated_fan_speed "$TEMPERATURE_FOR_THE_FAN_CURVE")
   local -r NOW="$(extra_devices_now)"
-  local ZONE LIVE TEMPERATURE NAME N CPU SPEED DRIVING=""
+  local ZONE LIVE TEMPERATURE NAME N CPU SPEED DRIVING="" DRIVING_KEY=""
   FAN_ZONE_STATUS_ROWS=()
   for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
     [ -n "${FAN_ZONE_FANS_OF[$ZONE]:-}" ] || continue
@@ -1140,9 +1635,12 @@ function compute_fan_zone_speeds() {
     FAN_ZONE_STATUS_ROWS+=("$ZONE|${FAN_ZONE_FANS_OF[$ZONE]}|$NAME|$SPEED")
     if [[ "$EVERY_FAN" =~ ^[0-9]+$ ]] && (( SPEED > EVERY_FAN )); then
       DRIVING+="${DRIVING:+, }$NAME drives $ZONE (fans ${FAN_ZONE_FANS_OF[$ZONE]})"
+      # The same without the temperature : what the log compares, so a degree up or down is no news
+      DRIVING_KEY+="${DRIVING_KEY:+, }${NAME% *} drives $ZONE"
     fi
   done
   FAN_ZONES_DRIVING=$DRIVING
+  FAN_ZONES_DRIVING_KEY=$DRIVING_KEY
 }
 
 # The startup lines : each zone, its fans and what is in it
@@ -1155,14 +1653,15 @@ function start_fan_zones() {
     return 0
   fi
   echo "Fan zones: Enabled"
-  local ZONE ID MEMBERS N
+  local ZONE ID MEMBERS N PLACE
   for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
     [ -n "${FAN_ZONE_FANS_OF[$ZONE]:-}" ] || continue
     MEMBERS=""
     for ID in "${EXTRA_DEVICE_IDS[@]}"; do
       [[ " ${EXTRA_DEVICE_ZONES[$ID]:-} " == *" $ZONE "* ]] || continue
       MEMBERS+="${MEMBERS:+, }${EXTRA_DEVICE_NAME[$ID]%% (*}"
-      [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ] && MEMBERS+=" (bay ${EXTRA_DEVICE_BAY[$ID]})"
+      PLACE=$(device_place "$ID")
+      [ -n "$PLACE" ] && MEMBERS+=" ($PLACE)"
     done
     for N in "${!CPU_ZONES[@]}"; do
       [[ " ${CPU_ZONES[$N]} " == *" $ZONE "* ]] && MEMBERS+="${MEMBERS:+, }CPU $N"
@@ -1171,39 +1670,6 @@ function start_fan_zones() {
   done
   [ -n "$FAN_ZONE_PROBLEMS_TEXT" ] && echo "  Ignored: $FAN_ZONE_PROBLEMS_TEXT"
   return 0
-}
-
-# The [zone] sections as write_devices_conf() writes them, with an example when there are none
-function write_fan_zones_section() {
-  cat <<'ZONES'
-
-# --------------------------------------------------------------------------------------------------
-#  Fan zones : which fans cool which place. Without any, every device drives every fan
-#      fans    = 1 2        the zone's fans, as the iDRAC numbers them
-#      bays    = 12 13      drives, by the "bay" written in their [device] section
-#      devices = cache      anything else, by name
-#      cpus    = 1          CPUs, by number
-#      bias    = 10         optional : extra points at low speed for these fans, instead of FAN_SPEED_BIAS
-#  The hottest member of a zone runs the curve for the zone's fans. Whatever is in no zone, CPUs
-#  included, drives every fan. Find the fans with : docker exec -d <container> fan-test map
-# --------------------------------------------------------------------------------------------------
-ZONES
-  if (( ${#EXTRA_ZONE_NAMES[@]} == 0 )); then
-    echo "# [zone rear-left]"
-    echo "# fans    = 1 2"
-    echo "# bays    = 12 13"
-    return 0
-  fi
-  local ZONE
-  for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
-    echo "[zone $ZONE]"
-    echo "fans    = ${EXTRA_ZONE_FANS[$ZONE]:-}"
-    [ -n "${EXTRA_ZONE_BAYS[$ZONE]:-}" ] && echo "bays    = ${EXTRA_ZONE_BAYS[$ZONE]}"
-    [ -n "${EXTRA_ZONE_DEVICES[$ZONE]:-}" ] && echo "devices = ${EXTRA_ZONE_DEVICES[$ZONE]}"
-    [ -n "${EXTRA_ZONE_CPUS[$ZONE]:-}" ] && echo "cpus    = ${EXTRA_ZONE_CPUS[$ZONE]}"
-    [ -n "${EXTRA_ZONE_BIAS[$ZONE]:-}" ] && echo "bias    = ${EXTRA_ZONE_BIAS[$ZONE]}"
-    echo ""
-  done
 }
 
 # --- per-fan speeds -------------------------------------------------------------------------------
@@ -1398,7 +1864,7 @@ function write_status_page() {
     elif [[ "$CRITICAL" =~ ^[0-9]+$ ]] && (( TEMPERATURE >= CRITICAL )); then STATE="critical"
     elif [[ "$START" =~ ^[0-9]+$ ]] && (( TEMPERATURE > START )); then STATE="raising fans"
     fi
-    case "$GROUP" in hdd) GROUP=HDD ;; nvme) GROUP=NVMe ;; gpu) GROUP=GPU ;; *) GROUP=Other ;; esac
+    case "$GROUP" in hdd) GROUP=HDD ;; nvme) GROUP=NVMe ;; gpu) GROUP=GPU ;; other) GROUP=Other ;; *) html_escape GROUP "$GROUP" ;; esac
     DEVICE_ROWS+="<tr class=\"${STATE// /-}\"><td>$NAME</td><td>$GROUP</td><td>$TEMPERATURE</td><td>$START</td><td>$CRITICAL</td><td>$STATE</td></tr>"$'\n'
   done
   local ZONE_TABLE="" ZONE FANS SPEED
