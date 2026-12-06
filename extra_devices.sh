@@ -153,10 +153,24 @@ function unraid_drive_trip_temperature() {
   sed -n 's/^Drive Trip Temperature:[[:space:]]*\([0-9]\{1,3\}\) C.*/\1/p' "$UNRAID_EMHTTP/smart/$1" 2>/dev/null | head -1
 }
 
+# The bay a drive sits in, as its SAS controller numbers it (/sys/class/sas_device, no backplane
+# enclosure needed), or nothing. Usage : drive_bay /sys/block/sdX
+function drive_bay() {
+  local -r DEVICE="$(readlink -f "$1/device" 2>/dev/null)"
+  [[ "$DEVICE" == */end_device-* ]] || return 0
+  # The last end device on the path is the drive's own, past any expander
+  local END_DEVICE="${DEVICE##*/end_device-}"
+  END_DEVICE="end_device-${END_DEVICE%%/*}"
+  local BAY
+  BAY=$(read_trimmed "$EXTRA_DEVICES_SYS_ROOT/class/sas_device/$END_DEVICE/bay_identifier")
+  [[ "$BAY" =~ ^[0-9]+$ ]] && echo "$BAY"
+  return 0
+}
+
 # --- discovery ------------------------------------------------------------------------------------
 
 # Every device this container can read a temperature of, one per line :
-#   id|group|name|model|source|published critical|published start|current temperature
+#   id|group|name|model|source|published critical|published start|current temperature|bay
 # id is serial:<serial> for drives and pci:<address> for cards, which survive a reboot and a slot change.
 # A drive that both hwmon and Unraid report (an NVMe pool) is listed once, read from hwmon, named by Unraid
 function discover_extra_devices() {
@@ -169,9 +183,15 @@ function discover_extra_devices() {
   for CONTROLLER in "$EXTRA_DEVICES_SYS_ROOT"/class/nvme/nvme*; do
     [ -r "$CONTROLLER/serial" ] && KNOWN_SERIALS+=("$(read_trimmed "$CONTROLLER/serial")")
   done
-  local BLOCK
+  # and the bay each of those drives sits in
+  local -A BAY_OF_SERIAL=()
+  local BLOCK BAY
   for BLOCK in "$EXTRA_DEVICES_SYS_ROOT"/block/sd*; do
-    [ -r "$BLOCK/device/vpd_pg80" ] && KNOWN_SERIALS+=("$(read_trimmed "$BLOCK/device/vpd_pg80")")
+    [ -r "$BLOCK/device/vpd_pg80" ] || continue
+    SERIAL=$(read_trimmed "$BLOCK/device/vpd_pg80")
+    KNOWN_SERIALS+=("$SERIAL")
+    BAY=$(drive_bay "$BLOCK")
+    [ -n "$BAY" ] && BAY_OF_SERIAL[$SERIAL]=$BAY
   done
 
   while IFS='|' read -r NAME ID TEMPERATURE; do
@@ -194,7 +214,7 @@ function discover_extra_devices() {
     [ -n "$HWMON" ] || continue
     CRITICAL=$(hwmon_lowest_limit "$HWMON" crit)
     NAME="${UNRAID_NAME_OF_SERIAL[$SERIAL]:-$(basename "$CONTROLLER")}"
-    echo "serial:$SERIAL|nvme|$NAME|$MODEL|hwmon|$CRITICAL||$(hwmon_hottest_temperature "$HWMON")"
+    echo "serial:$SERIAL|nvme|$NAME|$MODEL|hwmon|$CRITICAL||$(hwmon_hottest_temperature "$HWMON")|"
     SEEN[$SERIAL]=1
   done
 
@@ -214,7 +234,7 @@ function discover_extra_devices() {
     CHIP=$(read_trimmed "$DIRECTORY/name")
     CRITICAL=$(hwmon_lowest_limit "$DIRECTORY" crit)
     TEMPERATURE=$(hwmon_hottest_temperature "$DIRECTORY")
-    echo "pci:$ADDRESS|$GROUP|$CHIP ($ADDRESS)|$CHIP|hwmon|$CRITICAL||$TEMPERATURE"
+    echo "pci:$ADDRESS|$GROUP|$CHIP ($ADDRESS)|$CHIP|hwmon|$CRITICAL||$TEMPERATURE|"
   done
 
   # Hard drives : Unraid's own readings, and the trip temperature a SAS drive publishes
@@ -229,14 +249,15 @@ function discover_extra_devices() {
     SEEN[$SERIAL]=1
     MODEL=${ID%%_"$SERIAL"*}
     [ "$TEMPERATURE" == "*" ] && TEMPERATURE="spun down"
-    echo "serial:$SERIAL|hdd|$NAME|$MODEL|unraid|$(unraid_drive_trip_temperature "$NAME")||$TEMPERATURE"
+    echo "serial:$SERIAL|hdd|$NAME|$MODEL|unraid|$(unraid_drive_trip_temperature "$NAME")||$TEMPERATURE|${BAY_OF_SERIAL[$SERIAL]:-}"
   done <<< "$(unraid_disks)"
 }
 
 # --- devices.conf ---------------------------------------------------------------------------------
 
-# Loads DEVICES_CONF into EXTRA_GROUP_*, EXTRA_DEVICE_* and FAN_TEST_* maps. Lines are "key = value", a
-# "#" starts a comment, sections are "[group <name>]", "[device <id>]" and "[test]"
+# Loads DEVICES_CONF into EXTRA_GROUP_*, EXTRA_DEVICE_*, EXTRA_ZONE_* and FAN_TEST_* maps. Lines are
+# "key = value", a "#" starts a comment, sections are "[group <name>]", "[device <id>]", "[zone <name>]"
+# and "[test]"
 function load_devices_conf() {
   declare -gA EXTRA_GROUP_ENABLED=() EXTRA_GROUP_START=() EXTRA_GROUP_CRITICAL=()
   declare -gA FAN_TEST_FANS=()
@@ -244,17 +265,19 @@ function load_devices_conf() {
   FAN_TEST_ENDS=""
   declare -gA EXTRA_DEVICE_GROUP=() EXTRA_DEVICE_NAME=() EXTRA_DEVICE_MODEL=() EXTRA_DEVICE_SOURCE=() \
     EXTRA_DEVICE_ENABLED=() EXTRA_DEVICE_START=() EXTRA_DEVICE_CRITICAL=() EXTRA_DEVICE_PUBLISHED_CRITICAL=() \
-    EXTRA_DEVICE_STATUS=()
-  declare -ga EXTRA_DEVICE_IDS=()
+    EXTRA_DEVICE_STATUS=() EXTRA_DEVICE_BAY=()
+  declare -ga EXTRA_DEVICE_IDS=() EXTRA_ZONE_NAMES=()
+  declare -gA EXTRA_ZONE_FANS=() EXTRA_ZONE_BAYS=() EXTRA_ZONE_DEVICES=() EXTRA_ZONE_CPUS=() EXTRA_ZONE_BIAS=()
   [ -r "$DEVICES_CONF" ] || return 1
   local LINE KIND SECTION KEY VALUE
   while IFS= read -r LINE || [ -n "$LINE" ]; do
     LINE="${LINE%%#*}"
     LINE=$(trimmed "$LINE")
     [ -n "$LINE" ] || continue
-    if [[ "$LINE" =~ ^\[(group|device)[[:space:]]+([^]]+)\]$ ]]; then
+    if [[ "$LINE" =~ ^\[(group|device|zone)[[:space:]]+([^]]+)\]$ ]]; then
       KIND=${BASH_REMATCH[1]}; SECTION=$(trimmed "${BASH_REMATCH[2]}")
       [ "$KIND" == device ] && EXTRA_DEVICE_IDS+=("$SECTION")
+      [ "$KIND" == zone ] && EXTRA_ZONE_NAMES+=("$SECTION")
       continue
     fi
     if [ "$LINE" == "[test]" ]; then
@@ -277,6 +300,12 @@ function load_devices_conf() {
       device:critical) EXTRA_DEVICE_CRITICAL[$SECTION]=$VALUE ;;
       device:published_critical) EXTRA_DEVICE_PUBLISHED_CRITICAL[$SECTION]=$VALUE ;;
       device:status) EXTRA_DEVICE_STATUS[$SECTION]=$VALUE ;;
+      device:bay) EXTRA_DEVICE_BAY[$SECTION]=$VALUE ;;
+      zone:fans) EXTRA_ZONE_FANS[$SECTION]=$VALUE ;;
+      zone:bays) EXTRA_ZONE_BAYS[$SECTION]=$VALUE ;;
+      zone:devices) EXTRA_ZONE_DEVICES[$SECTION]=$VALUE ;;
+      zone:cpus) EXTRA_ZONE_CPUS[$SECTION]=$VALUE ;;
+      zone:bias) EXTRA_ZONE_BIAS[$SECTION]=$VALUE ;;
       test:enabled) FAN_TEST_ENABLED=$VALUE ;;
       test:ends) FAN_TEST_ENDS=$VALUE ;;
       # "fan 4" : the number is kept as written, read_fan_test() checks it
@@ -342,6 +371,9 @@ function write_devices_conf() {
 #      start     = °C                   (a device left blank follows its group)
 #      critical  = °C                   (a device left blank follows its group)
 #
+#  Which fans : by default every device drives every fan. [zone] sections near the end of this file
+#  give a place in the server (bays, cards, CPUs) its own fans.
+#
 #  Re-scan for new or removed devices :   docker exec -it <container> fan-setup --rescan
 #  New devices are added disabled. Removed devices are kept, marked "status = missing".
 #  The container picks up changes to this file on its next check, no restart needed.
@@ -372,8 +404,12 @@ HEADER
         echo "critical            = ${EXTRA_DEVICE_CRITICAL[$ID]:-}"
         echo "published_critical  = ${EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]:-}   # what the device itself reports, if anything"
         echo "status              = ${EXTRA_DEVICE_STATUS[$ID]:-present}"
+        if [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ]; then
+          echo "bay                 = ${EXTRA_DEVICE_BAY[$ID]}   # the bay its SAS controller reports, for [zone] bays"
+        fi
       done
     done
+    write_fan_zones_section
     write_fan_test_section
   } > "$TEMPORARY" && mv "$TEMPORARY" "$DEVICES_CONF"
 }
@@ -383,8 +419,8 @@ HEADER
 function rescan_extra_devices() {
   load_devices_conf || true
   local -A FOUND=()
-  local ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE
-  while IFS='|' read -r ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE; do
+  local ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY
+  while IFS='|' read -r ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY; do
     [ -n "$ID" ] || continue
     FOUND[$ID]=1
     if [ -z "${EXTRA_DEVICE_GROUP[$ID]:-}" ]; then
@@ -396,6 +432,8 @@ function rescan_extra_devices() {
     fi
     EXTRA_DEVICE_NAME[$ID]=$NAME; EXTRA_DEVICE_MODEL[$ID]=$MODEL; EXTRA_DEVICE_SOURCE[$ID]=$SOURCE
     EXTRA_DEVICE_PUBLISHED_CRITICAL[$ID]=$CRITICAL; EXTRA_DEVICE_STATUS[$ID]=present
+    # The bay is where the drive is now : a drive moved to another bay moves to that bay's zone
+    EXTRA_DEVICE_BAY[$ID]=$BAY
   done <<< "$(discover_extra_devices)"
   for ID in "${EXTRA_DEVICE_IDS[@]}"; do
     if [ -z "${FOUND[$ID]:-}" ] && [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ]; then
@@ -449,19 +487,23 @@ EXTRA_DEVICES_PREVIOUS_MISSING=""
 
 # Called once per monitoring cycle : reloads DEVICES_CONF when it changed, then reads every enabled
 # device. Leaves EXTRA_DEVICES_CRITICAL (label/temperature pairs), EXTRA_DEVICES_MISSING (names) and
-# EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE (with the name in EXTRA_DEVICES_HOTTEST_NAME)
+# EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE (with the name in EXTRA_DEVICES_HOTTEST_NAME) for what drives
+# every fan, FAN_ZONE_LIVE (with FAN_ZONE_LIVE_NAME) for what sits in a fan zone
 function refresh_extra_devices() {
   EXTRA_DEVICES_TABLE_CELLS=""
   EXTRA_DEVICES_CRITICAL=()
   EXTRA_DEVICES_MISSING=()
   EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE=""
   EXTRA_DEVICES_HOTTEST_NAME=""
+  FAN_ZONE_LIVE=()
+  FAN_ZONE_LIVE_NAME=()
   is_extra_devices_enabled || return 0
   if [ "$(stat -c %Y "$DEVICES_CONF" 2>/dev/null)" != "${DEVICES_CONF_LOADED_MTIME:-}" ]; then
     load_devices_conf || return 0
   fi
   read_fan_test
-  local ID ENABLED START CRITICAL TEMPERATURE PLACED GROUP
+  resolve_fan_zones
+  local ID ENABLED START CRITICAL TEMPERATURE PLACED GROUP ZONE
   local -r CPU_START="$CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" CPU_CRITICAL="$CPU_TEMPERATURE_THRESHOLD"
   local -A TABLE_HOTTEST=() TABLE_HOTTEST_NAME=() TABLE_IDLE=()
   EXTRA_DEVICES_STATUS_ROWS=()
@@ -493,6 +535,16 @@ function refresh_extra_devices() {
     fi
     (( TEMPERATURE > START )) || continue
     PLACED=$(( CPU_START + (CPU_CRITICAL - CPU_START) * (TEMPERATURE - START) / (CRITICAL - START) ))
+    # A device in a fan zone drives that zone's fans only
+    if [ -n "${EXTRA_DEVICE_ZONES[$ID]:-}" ]; then
+      for ZONE in ${EXTRA_DEVICE_ZONES[$ID]}; do
+        if [ -z "${FAN_ZONE_LIVE[$ZONE]:-}" ] || (( PLACED > FAN_ZONE_LIVE[$ZONE] )); then
+          FAN_ZONE_LIVE[$ZONE]=$PLACED
+          FAN_ZONE_LIVE_NAME[$ZONE]="${EXTRA_DEVICE_NAME[$ID]%% (*} ${TEMPERATURE}°C"
+        fi
+      done
+      continue
+    fi
     if [ -z "$EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE" ] || (( PLACED > EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE )); then
       EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE=$PLACED
       EXTRA_DEVICES_HOTTEST_NAME="${EXTRA_DEVICE_NAME[$ID]} ${TEMPERATURE}°C"
@@ -560,13 +612,23 @@ function is_any_extra_device_overheating() {
 }
 
 # The temperature the curve follows : the hottest CPU, unless an enabled device placed on the CPU scale
-# is hotter. The device part goes through the hysteresis ; the CPUs never do
+# is hotter. The device part goes through the hysteresis ; the CPUs never do. With fan zones, only what
+# is in no zone counts here, and each zone gets its own temperature and speed (compute_fan_zone_speeds)
 # Usage : compute_temperature_for_the_fan_curve $HOTTEST_CPU_TEMPERATURE
 function compute_temperature_for_the_fan_curve() {
+  local CPU_FOR_EVERY_FAN="$1"
   # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
   TEMPERATURE_FOR_THE_FAN_CURVE="$1"
   EXTRA_DEVICES_DRIVING=""
+  FAN_ZONE_SPEED=()
+  FAN_ZONES_DRIVING=""
+  FAN_ZONE_HOTTEST_TEMPERATURE=""
   is_extra_devices_enabled || return 0
+  if $FAN_ZONES_ACTIVE && (( ${#CPU_ZONES[@]} > 0 )); then
+    hottest_cpu_outside_the_fan_zones
+    CPU_FOR_EVERY_FAN=$HOTTEST_CPU_OUTSIDE_THE_FAN_ZONES
+    TEMPERATURE_FOR_THE_FAN_CURVE=$CPU_FOR_EVERY_FAN
+  fi
   local -r LIVE="${EXTRA_DEVICES_HOTTEST_ON_THE_CPU_SCALE:-0}" NOW="$(extra_devices_now)"
   if [ -z "$EXTRA_DEVICES_HELD_TEMPERATURE" ] || (( LIVE >= EXTRA_DEVICES_HELD_TEMPERATURE )); then
     EXTRA_DEVICES_HELD_TEMPERATURE=$LIVE
@@ -579,11 +641,15 @@ function compute_temperature_for_the_fan_curve() {
     (( EXTRA_DEVICES_HELD_TEMPERATURE < LIVE )) && EXTRA_DEVICES_HELD_TEMPERATURE=$LIVE
     EXTRA_DEVICES_LOWER_SINCE=$NOW
   fi
-  if [[ "$1" =~ ^[0-9]+$ ]] && (( EXTRA_DEVICES_HELD_TEMPERATURE > $1 )); then
+  # Every CPU in a zone leaves no CPU reading here : a device past its start then drives every fan alone
+  if { [[ "$CPU_FOR_EVERY_FAN" =~ ^[0-9]+$ ]] && (( EXTRA_DEVICES_HELD_TEMPERATURE > CPU_FOR_EVERY_FAN )); } || \
+    { [ -z "$CPU_FOR_EVERY_FAN" ] && $FAN_ZONES_ACTIVE && (( EXTRA_DEVICES_HELD_TEMPERATURE > 0 )); }; then
     # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
     TEMPERATURE_FOR_THE_FAN_CURVE=$EXTRA_DEVICES_HELD_TEMPERATURE
     EXTRA_DEVICES_DRIVING="${EXTRA_DEVICES_HELD_NAME:-}"
   fi
+  $FAN_ZONES_ACTIVE && compute_fan_zone_speeds
+  return 0
 }
 
 # The fan speed with the missing-device escalation added : +EXTRA_DEVICES_MISSING_DEVICE_STEP per check
@@ -607,6 +673,12 @@ function compute_fan_speed_with_missing_device_escalation() {
 function compute_extra_devices_comment() {
   EXTRA_DEVICES_COMMENT=""
   is_extra_devices_enabled || return 0
+  # The controller's own comment wins the column, and it writes one right after this when it takes the
+  # fans back from Dell or on its first check : news from here then waits for the next check, not lost
+  local CONTROLLER_HAS_NEWS=false
+  if [ "${COMMENT:- -}" != " -" ] || ${IS_DELL_DEFAULT_FAN_CONTROL_PROFILE_APPLIED:-false} || ${IS_FIRST_MONITORING_CYCLE:-false}; then
+    CONTROLLER_HAS_NEWS=true
+  fi
   local MISSING="" NAME
   for NAME in "${EXTRA_DEVICES_MISSING[@]}"; do MISSING+="${MISSING:+, }$NAME"; done
   local COMMENT=""
@@ -616,17 +688,29 @@ function compute_extra_devices_comment() {
     else
       COMMENT="All device temperatures can be read again."
     fi
-  elif [ "$EXTRA_DEVICES_DRIVING" != "$EXTRA_DEVICES_PREVIOUS_DRIVING" ]; then
-    if [ -n "$EXTRA_DEVICES_DRIVING" ]; then
-      COMMENT="$EXTRA_DEVICES_DRIVING is the hottest relative to its limits, it drives the fan curve."
-    else
-      COMMENT="The CPUs drive the fan curve again."
+  else
+    if [ "$EXTRA_DEVICES_DRIVING" != "$EXTRA_DEVICES_PREVIOUS_DRIVING" ]; then
+      if [ -n "$EXTRA_DEVICES_DRIVING" ]; then
+        COMMENT="$EXTRA_DEVICES_DRIVING is the hottest relative to its limits, it drives the fan curve."
+      else
+        COMMENT="The CPUs drive the fan curve again."
+      fi
+    fi
+    if [ "$FAN_ZONES_DRIVING" != "$FAN_ZONES_PREVIOUS_DRIVING" ]; then
+      if [ -n "$FAN_ZONES_DRIVING" ]; then
+        COMMENT+="${COMMENT:+ }$FAN_ZONES_DRIVING."
+      else
+        COMMENT+="${COMMENT:+ }No zone is above the curve, every fan follows it."
+      fi
+    fi
+    if [ "$FAN_ZONE_PROBLEMS_TEXT" != "$FAN_ZONE_PREVIOUS_PROBLEMS_TEXT" ] && [ -n "$FAN_ZONE_PROBLEMS_TEXT" ]; then
+      COMMENT+="${COMMENT:+ }Fan zones: $FAN_ZONE_PROBLEMS_TEXT."
     fi
   fi
   if [ -z "$COMMENT" ] && ! $FAN_TEST_ACTIVE && $FAN_SPEED_BIAS_ENABLED && [ "$EXTRA_DEVICES_FAN_SPEEDS" != "$EXTRA_DEVICES_PREVIOUS_FAN_SPEEDS" ]; then
     COMMENT="Fans biased to ${EXTRA_DEVICES_FAN_SPEEDS// //}%."
   fi
-  EXTRA_DEVICES_PREVIOUS_FAN_SPEEDS=$EXTRA_DEVICES_FAN_SPEEDS
+  $CONTROLLER_HAS_NEWS || EXTRA_DEVICES_PREVIOUS_FAN_SPEEDS=$EXTRA_DEVICES_FAN_SPEEDS
   # A test is named on every check it runs, so nobody reads the log without seeing it
   if $FAN_TEST_ACTIVE && $FAN_TEST_EASED; then
     COMMENT="Test on, $FAN_TEST_MINUTES_LEFT min left, but past half way up the curve so no fan goes below it: $FAN_TEST_TEXT.${COMMENT:+ $COMMENT}"
@@ -635,8 +719,12 @@ function compute_extra_devices_comment() {
   elif $FAN_TEST_JUST_ENDED; then
     COMMENT="Test over, back to normal.${COMMENT:+ $COMMENT}"
   fi
-  EXTRA_DEVICES_PREVIOUS_MISSING=$MISSING
-  EXTRA_DEVICES_PREVIOUS_DRIVING=$EXTRA_DEVICES_DRIVING
+  if ! $CONTROLLER_HAS_NEWS; then
+    EXTRA_DEVICES_PREVIOUS_MISSING=$MISSING
+    EXTRA_DEVICES_PREVIOUS_DRIVING=$EXTRA_DEVICES_DRIVING
+    FAN_ZONES_PREVIOUS_DRIVING=$FAN_ZONES_DRIVING
+    FAN_ZONE_PREVIOUS_PROBLEMS_TEXT=$FAN_ZONE_PROBLEMS_TEXT
+  fi
   # shellcheck disable=SC2034 # read by Dell_iDRAC_fan_controller.sh
   EXTRA_DEVICES_COMMENT=$COMMENT
 }
@@ -679,6 +767,7 @@ function start_extra_devices() {
   fi
   count_the_fans
   start_fan_speed_bias
+  start_fan_zones
 }
 
 # --- fan speed bias -------------------------------------------------------------------------------
@@ -696,7 +785,6 @@ FAN_SPEED_BIAS_SIDE="${FAN_SPEED_BIAS_SIDE:-left}"
 FAN_SPEED_BIAS_SPLIT="${FAN_SPEED_BIAS_SPLIT:-50}"
 FAN_SPEED_BIAS_ENABLED=false
 FAN_SPEED_BIAS_POINTS=()
-FAN_SPEED_BIAS_SPEEDS=""
 # The highest bias a fan may get. More than this between neighbours makes the slower fan's air loop back
 readonly MAXIMUM_FAN_SPEED_BIAS=30
 
@@ -749,28 +837,25 @@ function start_fan_speed_bias() {
   echo "Fan speed bias: Enabled ($FAN_SPEED_BIAS_SIDE side, $NUMBER_OF_FANS fans $LIST at ${DECIMAL_FAN_SPEED}%, $FADE_OUT)"
 }
 
-# The speed of each fan for a curve speed, as "50 45 40 30 30 30" in FAN_SPEED_BIAS_SPEEDS
-function compute_fan_speed_bias() {
-  local -r SPEED="$1"
+# One fan running at SPEED with POINTS of bias : the whole bias at FAN_SPEED, none from half way up to
+# HIGH_FAN_SPEED, in between in proportion. Sets FADED_FAN_SPEED
+function fade_fan_speed_bias() {
+  local -r SPEED="$1" POINTS="$2"
   local -r LOW="$DECIMAL_FAN_SPEED"
   # Twice the midpoint, so that the arithmetic below stays in whole numbers
   local TWICE_MIDDLE=$(( 2 * SPEED ))
   $LINE_INTERPOLATION_ENABLED && TWICE_MIDDLE=$(( DECIMAL_FAN_SPEED + DECIMAL_HIGH_FAN_SPEED ))
-  local I POINTS FAN SPEEDS=""
-  for I in "${!FAN_SPEED_BIAS_POINTS[@]}"; do
-    POINTS=${FAN_SPEED_BIAS_POINTS[$I]}
-    if ! $LINE_INTERPOLATION_ENABLED || (( SPEED <= LOW )); then
-      FAN=$(( SPEED + POINTS ))
-    elif (( 2 * SPEED >= TWICE_MIDDLE )); then
-      FAN=$SPEED
-    else
-      # Rounded to the nearest point
-      FAN=$(( SPEED + (2 * POINTS * (TWICE_MIDDLE - 2 * SPEED) + (TWICE_MIDDLE - 2 * LOW)) / (2 * (TWICE_MIDDLE - 2 * LOW)) ))
-    fi
-    (( FAN > 100 )) && FAN=100
-    SPEEDS+="${SPEEDS:+ }$FAN"
-  done
-  FAN_SPEED_BIAS_SPEEDS=$SPEEDS
+  local FAN
+  if ! $LINE_INTERPOLATION_ENABLED || (( SPEED <= LOW )); then
+    FAN=$(( SPEED + POINTS ))
+  elif (( 2 * SPEED >= TWICE_MIDDLE )); then
+    FAN=$SPEED
+  else
+    # Rounded to the nearest point
+    FAN=$(( SPEED + (2 * POINTS * (TWICE_MIDDLE - 2 * SPEED) + (TWICE_MIDDLE - 2 * LOW)) / (2 * (TWICE_MIDDLE - 2 * LOW)) ))
+  fi
+  (( FAN > 100 )) && FAN=100
+  FADED_FAN_SPEED=$FAN
 }
 
 # --- fan test -------------------------------------------------------------------------------------
@@ -878,8 +963,251 @@ function read_fan_test() {
   FAN_TEST_ACTIVE=true
 }
 
+# --- fan zones ------------------------------------------------------------------------------------
+# Where a part sits decides which fans cool it. A [zone <name>] section in DEVICES_CONF names some fans and
+# what sits in front of them :
+#
+#   [zone rear-left]
+#   fans    = 1 2          the zone's fans, numbered as the iDRAC lists them (fan 1 is the first)
+#   bays    = 12 13        drives, by the bay their SAS controller reports ("bay" in each [device])
+#   devices = cache        anything else, by its name in DEVICES_CONF (or its id)
+#   cpus    = 1            CPUs, by number
+#   bias    = 10           optional : points these fans get at low speed, as FAN_SPEED_BIAS, instead of it
+#
+# Each zone's hottest member is placed on the curve the same way as any device (its group's start and
+# critical) and asks for that speed on the zone's fans. Every fan runs at the highest of the curve and of
+# its zones. Whatever is in no zone, CPUs included, drives every fan, as without zones. Unchanged : a
+# device at its critical temperature or a hot CPU hands every fan to Dell, a missing device raises every
+# fan, and no fan runs more than MAXIMUM_FAN_SPEED_GAP points below the fastest. If the iDRAC refuses a
+# single-fan command, zones switch off and every member drives every fan again
+readonly MAXIMUM_FAN_SPEED_GAP=30
+FAN_ZONES_ACTIVE=false
+FAN_ZONES_DRIVING=""
+FAN_ZONES_PREVIOUS_DRIVING=""
+FAN_ZONE_PROBLEMS_TEXT=""
+FAN_ZONE_PREVIOUS_PROBLEMS_TEXT=""
+FAN_ZONE_HOTTEST_TEMPERATURE=""
+HOTTEST_CPU_OUTSIDE_THE_FAN_ZONES=""
+declare -a EXTRA_ZONE_NAMES=() FAN_ZONE_STATUS_ROWS=()
+declare -A EXTRA_DEVICE_ZONES=() CPU_ZONES=() FAN_ZONE_FANS_OF=() FAN_ZONE_BIAS=() FAN_ZONE_SPEED=() \
+  FAN_ZONE_LIVE=() FAN_ZONE_LIVE_NAME=() FAN_ZONE_HELD=() FAN_ZONE_HELD_NAME=() FAN_ZONE_LOWER_SINCE=()
+
+# "1 2", "1,2", "3-5" or a mix : prints the numbers one per line, and "bad:<word>" for a word that is not
+# a number or a range
+function zone_numbers() {
+  local WORD FROM TO N
+  for WORD in ${1//,/ }; do
+    if [[ "$WORD" =~ ^[0-9]+$ ]]; then
+      echo "$((10#$WORD))"
+    elif [[ "$WORD" =~ ^([0-9]+)-([0-9]+)$ ]] && (( 10#${BASH_REMATCH[1]} <= 10#${BASH_REMATCH[2]} )); then
+      FROM=$((10#${BASH_REMATCH[1]})); TO=$((10#${BASH_REMATCH[2]}))
+      for (( N = FROM; N <= TO; N++ )); do echo "$N"; done
+    else
+      echo "bad:$WORD"
+    fi
+  done
+}
+
+# Why zones can't work on this server right now, or nothing when they can
+function why_fan_zones_are_off() {
+  if (( EXTRA_DEVICES_NUMBER_OF_FANS == 0 )); then
+    echo "the iDRAC reports $EXTRA_DEVICES_FAN_RPM_SENSORS fan RPM sensors, zones need 2 to 16"
+  elif $PER_FAN_SPEEDS_REFUSED; then
+    echo "the iDRAC refused to set a single fan"
+  elif ! $LINE_INTERPOLATION_ENABLED; then
+    echo "they need a fan curve, and HIGH_FAN_SPEED is not set"
+  fi
+}
+
+# Called each check, after DEVICES_CONF is loaded : turns the [zone] sections into FAN_ZONE_FANS_OF and
+# FAN_ZONE_BIAS (per zone), EXTRA_DEVICE_ZONES (per device id) and CPU_ZONES (per CPU number), and sets
+# FAN_ZONES_ACTIVE. What is wrong in a zone is left out of it and listed in FAN_ZONE_PROBLEMS_TEXT
+function resolve_fan_zones() {
+  FAN_ZONES_ACTIVE=false
+  FAN_ZONE_FANS_OF=()
+  FAN_ZONE_BIAS=()
+  EXTRA_DEVICE_ZONES=()
+  CPU_ZONES=()
+  FAN_ZONE_PROBLEMS_TEXT=""
+  (( ${#EXTRA_ZONE_NAMES[@]} > 0 )) || return 0
+  [ -z "$(why_fan_zones_are_off)" ] || return 0
+  local ZONE N FANS BAYS ID NAME WORD PROBLEMS=""
+  # Before the first check the CPUs are not counted yet : any CPU number is taken then
+  local -r CPU_COUNT=${#DETECTED_CPU_TEMPERATURES[@]}
+  for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
+    FANS=""
+    for N in $(zone_numbers "${EXTRA_ZONE_FANS[$ZONE]:-}"); do
+      if [[ "$N" =~ ^[0-9]+$ ]] && (( N >= 1 && N <= EXTRA_DEVICES_NUMBER_OF_FANS )); then
+        [[ " $FANS " == *" $N "* ]] || FANS+="${FANS:+ }$N"
+      else
+        PROBLEMS+="${PROBLEMS:+, }$ZONE has no fan ${N#bad:}"
+      fi
+    done
+    if [ -z "$FANS" ]; then
+      PROBLEMS+="${PROBLEMS:+, }$ZONE has no fans this server has, its members drive every fan"
+      continue
+    fi
+    FAN_ZONE_FANS_OF[$ZONE]=$FANS
+    if [ -n "${EXTRA_ZONE_BIAS[$ZONE]:-}" ]; then
+      if [[ "${EXTRA_ZONE_BIAS[$ZONE]}" =~ ^[0-9]+$ ]] && (( 10#${EXTRA_ZONE_BIAS[$ZONE]} <= MAXIMUM_FAN_SPEED_BIAS )); then
+        FAN_ZONE_BIAS[$ZONE]=$((10#${EXTRA_ZONE_BIAS[$ZONE]}))
+      else
+        PROBLEMS+="${PROBLEMS:+, }$ZONE bias must be 0 to $MAXIMUM_FAN_SPEED_BIAS"
+      fi
+    fi
+    BAYS=" $(zone_numbers "${EXTRA_ZONE_BAYS[$ZONE]:-}" | tr '\n' ' ') "
+    for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+      NAME="${EXTRA_DEVICE_NAME[$ID]%% (*}"
+      if [[ " ${EXTRA_ZONE_DEVICES[$ZONE]:-} " == *" $NAME "* || " ${EXTRA_ZONE_DEVICES[$ZONE]:-} " == *" $ID "* ]] || \
+        { [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ] && [[ "$BAYS" == *" ${EXTRA_DEVICE_BAY[$ID]} "* ]]; }; then
+        EXTRA_DEVICE_ZONES[$ID]+="${EXTRA_DEVICE_ZONES[$ID]:+ }$ZONE"
+      fi
+    done
+    for N in $(zone_numbers "${EXTRA_ZONE_CPUS[$ZONE]:-}"); do
+      if [[ "$N" =~ ^[0-9]+$ ]] && (( N >= 1 )) && { (( CPU_COUNT == 0 )) || (( N <= CPU_COUNT )); }; then
+        CPU_ZONES[$N]+="${CPU_ZONES[$N]:+ }$ZONE"
+      else
+        PROBLEMS+="${PROBLEMS:+, }$ZONE has no CPU ${N#bad:}"
+      fi
+    done
+    for WORD in ${EXTRA_ZONE_DEVICES[$ZONE]:-}; do
+      for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+        [[ "$WORD" == "${EXTRA_DEVICE_NAME[$ID]%% (*}" || "$WORD" == "$ID" ]] && continue 2
+      done
+      PROBLEMS+="${PROBLEMS:+, }$ZONE names no device $WORD"
+    done
+    FAN_ZONES_ACTIVE=true
+  done
+  FAN_ZONE_PROBLEMS_TEXT=$PROBLEMS
+}
+
+# The hottest CPU in no zone, in HOTTEST_CPU_OUTSIDE_THE_FAN_ZONES : nothing when every CPU is in one
+function hottest_cpu_outside_the_fan_zones() {
+  HOTTEST_CPU_OUTSIDE_THE_FAN_ZONES=""
+  local I TEMPERATURE
+  for I in "${!DETECTED_CPU_TEMPERATURES[@]}"; do
+    [ -z "${CPU_ZONES[$((I + 1))]:-}" ] || continue
+    TEMPERATURE=${DETECTED_CPU_TEMPERATURES[$I]}
+    is_temperature_reading_valid "$TEMPERATURE" || continue
+    TEMPERATURE=$(normalize_decimal_value "$TEMPERATURE")
+    if [ -z "$HOTTEST_CPU_OUTSIDE_THE_FAN_ZONES" ] || (( TEMPERATURE > HOTTEST_CPU_OUTSIDE_THE_FAN_ZONES )); then
+      HOTTEST_CPU_OUTSIDE_THE_FAN_ZONES=$TEMPERATURE
+    fi
+  done
+}
+
+# Each zone's temperature (its hottest device through the same hysteresis as the rest, or its hottest
+# CPU) and the speed the curve gives it, in FAN_ZONE_SPEED. FAN_ZONES_DRIVING names the zones asking for
+# more than the curve gives every fan, for the log
+function compute_fan_zone_speeds() {
+  local EVERY_FAN
+  EVERY_FAN=$(compute_interpolated_fan_speed "$TEMPERATURE_FOR_THE_FAN_CURVE")
+  local -r NOW="$(extra_devices_now)"
+  local ZONE LIVE TEMPERATURE NAME N CPU SPEED DRIVING=""
+  FAN_ZONE_STATUS_ROWS=()
+  for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
+    [ -n "${FAN_ZONE_FANS_OF[$ZONE]:-}" ] || continue
+    # The same hysteresis as the devices that drive every fan : up at once, down in steps
+    LIVE=${FAN_ZONE_LIVE[$ZONE]:-0}
+    if [ -z "${FAN_ZONE_HELD[$ZONE]:-}" ] || (( LIVE >= FAN_ZONE_HELD[$ZONE] )); then
+      FAN_ZONE_HELD[$ZONE]=$LIVE
+      FAN_ZONE_LOWER_SINCE[$ZONE]=""
+      [ -n "${FAN_ZONE_LIVE_NAME[$ZONE]:-}" ] && FAN_ZONE_HELD_NAME[$ZONE]=${FAN_ZONE_LIVE_NAME[$ZONE]}
+    elif [ -z "${FAN_ZONE_LOWER_SINCE[$ZONE]:-}" ]; then
+      FAN_ZONE_LOWER_SINCE[$ZONE]=$NOW
+    elif (( NOW - FAN_ZONE_LOWER_SINCE[$ZONE] >= EXTRA_DEVICES_STEP_DOWN_DELAY )); then
+      FAN_ZONE_HELD[$ZONE]=$(( FAN_ZONE_HELD[$ZONE] - EXTRA_DEVICES_STEP_DOWN_DEGREES ))
+      (( FAN_ZONE_HELD[$ZONE] < LIVE )) && FAN_ZONE_HELD[$ZONE]=$LIVE
+      FAN_ZONE_LOWER_SINCE[$ZONE]=$NOW
+    fi
+    TEMPERATURE=${FAN_ZONE_HELD[$ZONE]}
+    NAME=""
+    (( TEMPERATURE > 0 )) && NAME=${FAN_ZONE_HELD_NAME[$ZONE]:-}
+    # The zone's CPUs, never held back
+    for N in "${!CPU_ZONES[@]}"; do
+      [[ " ${CPU_ZONES[$N]} " == *" $ZONE "* ]] || continue
+      CPU=${DETECTED_CPU_TEMPERATURES[$((N - 1))]:-}
+      is_temperature_reading_valid "$CPU" || continue
+      CPU=$(normalize_decimal_value "$CPU")
+      if (( CPU > TEMPERATURE )); then TEMPERATURE=$CPU; NAME="CPU $N ${CPU}°C"; fi
+    done
+    (( TEMPERATURE > 0 )) || continue
+    SPEED=$(compute_interpolated_fan_speed "$TEMPERATURE")
+    FAN_ZONE_SPEED[$ZONE]=$SPEED
+    if [ -z "$FAN_ZONE_HOTTEST_TEMPERATURE" ] || (( TEMPERATURE > FAN_ZONE_HOTTEST_TEMPERATURE )); then
+      FAN_ZONE_HOTTEST_TEMPERATURE=$TEMPERATURE
+    fi
+    FAN_ZONE_STATUS_ROWS+=("$ZONE|${FAN_ZONE_FANS_OF[$ZONE]}|$NAME|$SPEED")
+    if [[ "$EVERY_FAN" =~ ^[0-9]+$ ]] && (( SPEED > EVERY_FAN )); then
+      DRIVING+="${DRIVING:+, }$NAME drives $ZONE (fans ${FAN_ZONE_FANS_OF[$ZONE]})"
+    fi
+  done
+  FAN_ZONES_DRIVING=$DRIVING
+}
+
+# The startup lines : each zone, its fans and what is in it
+function start_fan_zones() {
+  resolve_fan_zones
+  (( ${#EXTRA_ZONE_NAMES[@]} > 0 )) || return 0
+  local -r WHY="$(why_fan_zones_are_off)"
+  if [ -n "$WHY" ]; then
+    echo "Fan zones: Ignored, $WHY ; every device drives every fan"
+    return 0
+  fi
+  echo "Fan zones: Enabled"
+  local ZONE ID MEMBERS N
+  for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
+    [ -n "${FAN_ZONE_FANS_OF[$ZONE]:-}" ] || continue
+    MEMBERS=""
+    for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+      [[ " ${EXTRA_DEVICE_ZONES[$ID]:-} " == *" $ZONE "* ]] || continue
+      MEMBERS+="${MEMBERS:+, }${EXTRA_DEVICE_NAME[$ID]%% (*}"
+      [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ] && MEMBERS+=" (bay ${EXTRA_DEVICE_BAY[$ID]})"
+    done
+    for N in "${!CPU_ZONES[@]}"; do
+      [[ " ${CPU_ZONES[$N]} " == *" $ZONE "* ]] && MEMBERS+="${MEMBERS:+, }CPU $N"
+    done
+    echo "  $ZONE: fans ${FAN_ZONE_FANS_OF[$ZONE]}${FAN_ZONE_BIAS[$ZONE]:+, bias +${FAN_ZONE_BIAS[$ZONE]}}: ${MEMBERS:-nothing found in it}"
+  done
+  [ -n "$FAN_ZONE_PROBLEMS_TEXT" ] && echo "  Ignored: $FAN_ZONE_PROBLEMS_TEXT"
+  return 0
+}
+
+# The [zone] sections as write_devices_conf() writes them, with an example when there are none
+function write_fan_zones_section() {
+  cat <<'ZONES'
+
+# --------------------------------------------------------------------------------------------------
+#  Fan zones : which fans cool which place. Without any, every device drives every fan
+#      fans    = 1 2        the zone's fans, as the iDRAC numbers them
+#      bays    = 12 13      drives, by the "bay" written in their [device] section
+#      devices = cache      anything else, by name
+#      cpus    = 1          CPUs, by number
+#      bias    = 10         optional : extra points at low speed for these fans, instead of FAN_SPEED_BIAS
+#  The hottest member of a zone runs the curve for the zone's fans. Whatever is in no zone, CPUs
+#  included, drives every fan. Find the fans with : docker exec -d <container> fan-test map
+# --------------------------------------------------------------------------------------------------
+ZONES
+  if (( ${#EXTRA_ZONE_NAMES[@]} == 0 )); then
+    echo "# [zone rear-left]"
+    echo "# fans    = 1 2"
+    echo "# bays    = 12 13"
+    return 0
+  fi
+  local ZONE
+  for ZONE in "${EXTRA_ZONE_NAMES[@]}"; do
+    echo "[zone $ZONE]"
+    echo "fans    = ${EXTRA_ZONE_FANS[$ZONE]:-}"
+    [ -n "${EXTRA_ZONE_BAYS[$ZONE]:-}" ] && echo "bays    = ${EXTRA_ZONE_BAYS[$ZONE]}"
+    [ -n "${EXTRA_ZONE_DEVICES[$ZONE]:-}" ] && echo "devices = ${EXTRA_ZONE_DEVICES[$ZONE]}"
+    [ -n "${EXTRA_ZONE_CPUS[$ZONE]:-}" ] && echo "cpus    = ${EXTRA_ZONE_CPUS[$ZONE]}"
+    [ -n "${EXTRA_ZONE_BIAS[$ZONE]:-}" ] && echo "bias    = ${EXTRA_ZONE_BIAS[$ZONE]}"
+    echo ""
+  done
+}
+
 # --- per-fan speeds -------------------------------------------------------------------------------
-# The bias and the test both set fans one by one, after the user profile set every fan at once. Fans are
+# The zones, the bias and the test all set fans one by one, after the user profile set every fan at once. Fans are
 # numbered by the iDRAC from 1, and fan N answers to identifier N - 1
 EXTRA_DEVICES_NUMBER_OF_FANS=0
 EXTRA_DEVICES_FAN_RPM_SENSORS=0
@@ -902,24 +1230,53 @@ function count_the_fans() {
   EXTRA_DEVICES_TABLE_HEADING+="$HEADING"
 }
 
-# Every fan's speed for a curve speed : the bias first, then the test, as "50 45 40 50 30 30" in
-# EXTRA_DEVICES_FAN_SPEEDS
+# Every fan's speed for a curve speed, as "50 45 40 50 30 30" in EXTRA_DEVICES_FAN_SPEEDS : the zones
+# first (each fan at the highest of the curve and its zones), then the bias (a zone's own, or else
+# FAN_SPEED_BIAS), then the gap limit, then the test
 function compute_per_fan_speeds() {
   local -r SPEED="$1"
-  local -a SPEEDS=()
-  local I CHANGE
-  if $FAN_SPEED_BIAS_ENABLED; then
-    compute_fan_speed_bias "$SPEED"
-    read -r -a SPEEDS <<< "$FAN_SPEED_BIAS_SPEEDS"
-  else
-    for (( I = 0; I < EXTRA_DEVICES_NUMBER_OF_FANS; I++ )); do SPEEDS+=("$SPEED"); done
+  local -a SPEEDS=() POINTS=()
+  local I CHANGE ZONE FAN ZONE_SPEED
+  for (( I = 0; I < EXTRA_DEVICES_NUMBER_OF_FANS; I++ )); do SPEEDS+=("$SPEED"); POINTS+=(0); done
+  $FAN_SPEED_BIAS_ENABLED && POINTS=("${FAN_SPEED_BIAS_POINTS[@]}")
+  if $FAN_ZONES_ACTIVE; then
+    local -A ZONE_BIASED=()
+    for ZONE in "${!FAN_ZONE_FANS_OF[@]}"; do
+      ZONE_SPEED=${FAN_ZONE_SPEED[$ZONE]:-}
+      # A missing device raises every fan, zones included
+      if [ -n "$ZONE_SPEED" ]; then
+        ZONE_SPEED=$(( ZONE_SPEED + EXTRA_DEVICES_MISSING_BOOST ))
+        (( ZONE_SPEED > 100 )) && ZONE_SPEED=100
+      fi
+      for FAN in ${FAN_ZONE_FANS_OF[$ZONE]}; do
+        I=$(( FAN - 1 ))
+        [ -n "$ZONE_SPEED" ] && (( ZONE_SPEED > SPEEDS[I] )) && SPEEDS[I]=$ZONE_SPEED
+        [ -n "${FAN_ZONE_BIAS[$ZONE]:-}" ] || continue
+        # A zone's bias replaces FAN_SPEED_BIAS on its fans ; two zones sharing a fan, the larger wins
+        if [ -z "${ZONE_BIASED[$I]:-}" ] || (( FAN_ZONE_BIAS[$ZONE] > POINTS[I] )); then POINTS[I]=${FAN_ZONE_BIAS[$ZONE]}; fi
+        ZONE_BIASED[$I]=1
+      done
+    done
   fi
+  local TOP=0
+  for I in "${!SPEEDS[@]}"; do
+    fade_fan_speed_bias "${SPEEDS[$I]}" "${POINTS[$I]}"
+    SPEEDS[I]=$FADED_FAN_SPEED
+    (( SPEEDS[I] > TOP )) && TOP=${SPEEDS[$I]}
+  done
+  # No fan far below the fastest : the slow one's air would loop back
+  for I in "${!SPEEDS[@]}"; do
+    (( SPEEDS[I] < TOP - MAXIMUM_FAN_SPEED_GAP )) && SPEEDS[I]=$(( TOP - MAXIMUM_FAN_SPEED_GAP ))
+  done
   FAN_TEST_EASED=false
   if $FAN_TEST_ACTIVE; then
     local -a CURVE=("${SPEEDS[@]}")
-    # Half way up the curve : the test may still raise a fan, no longer hold one below the curve
-    if $LINE_INTERPOLATION_ENABLED && [[ "${TEMPERATURE_FOR_THE_FAN_CURVE:-}" =~ ^[0-9]+$ ]] && \
-      (( 2 * TEMPERATURE_FOR_THE_FAN_CURVE >= CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION + CPU_TEMPERATURE_THRESHOLD )); then
+    # Half way up the curve, for what drives every fan or for any zone : the test may still raise a fan,
+    # no longer hold one below the curve
+    local HOTTEST="${TEMPERATURE_FOR_THE_FAN_CURVE:-}"
+    [[ "$FAN_ZONE_HOTTEST_TEMPERATURE" =~ ^[0-9]+$ ]] && { ! [[ "$HOTTEST" =~ ^[0-9]+$ ]] || (( FAN_ZONE_HOTTEST_TEMPERATURE > HOTTEST )); } && HOTTEST=$FAN_ZONE_HOTTEST_TEMPERATURE
+    if $LINE_INTERPOLATION_ENABLED && [[ "$HOTTEST" =~ ^[0-9]+$ ]] && \
+      (( 2 * HOTTEST >= CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION + CPU_TEMPERATURE_THRESHOLD )); then
       FAN_TEST_EASED=true
     fi
     for I in "${!FAN_TEST_CHANGES[@]}"; do
@@ -938,8 +1295,8 @@ function compute_per_fan_speeds() {
   EXTRA_DEVICES_FAN_SPEEDS="${SPEEDS[*]}"
 }
 
-# Called right after the user profile was applied at SPEED to every fan : sets the fans the bias or the
-# test give another speed, one by one. The table's last column and the comment say what each fan got
+# Called right after the user profile was applied at SPEED to every fan : sets the fans the zones, the
+# bias or the test give another speed, one by one. The table's last column and the comment say what each fan got
 function apply_per_fan_speeds() {
   EXTRA_DEVICES_FAN_SPEEDS=""
   (( EXTRA_DEVICES_NUMBER_OF_FANS > 0 )) || return 0
@@ -962,9 +1319,10 @@ function apply_per_fan_speeds() {
     STDERR=$(ipmitool -I $IDRAC_LOGIN_STRING raw 0x30 0x30 0x02 "$FAN_IDENTIFIER" "$FAN_HEXADECIMAL_SPEED" 2>&1 >/dev/null)
     # shellcheck disable=SC2181  # $? here is the command substitution above
     if [ $? -ne 0 ]; then
-      # Refused once, refused for good : every fan stays at the curve speed, as without a bias or a test
+      # Refused once, refused for good : every fan stays at the curve speed, as without zones, a bias or a
+      # test, and from the next check every zone member drives every fan
       PER_FAN_SPEEDS_REFUSED=true
-      print_error "Fan $((I + 1)) could not be set on its own, fan speed bias and fan tests switched off, every fan follows the curve. ipmitool said: $STDERR"
+      print_error "Fan $((I + 1)) could not be set on its own, fan zones, fan speed bias and fan tests switched off, every fan follows the curve. ipmitool said: $STDERR"
       return 1
     fi
   done
@@ -1043,6 +1401,16 @@ function write_status_page() {
     case "$GROUP" in hdd) GROUP=HDD ;; nvme) GROUP=NVMe ;; gpu) GROUP=GPU ;; *) GROUP=Other ;; esac
     DEVICE_ROWS+="<tr class=\"${STATE// /-}\"><td>$NAME</td><td>$GROUP</td><td>$TEMPERATURE</td><td>$START</td><td>$CRITICAL</td><td>$STATE</td></tr>"$'\n'
   done
+  local ZONE_TABLE="" ZONE FANS SPEED
+  if (( ${#FAN_ZONE_STATUS_ROWS[@]} > 0 )); then
+    for ROW in "${FAN_ZONE_STATUS_ROWS[@]}"; do
+      IFS='|' read -r ZONE FANS NAME SPEED <<< "$ROW"
+      html_escape ZONE "$ZONE"
+      html_escape NAME "${NAME:--}"
+      ZONE_TABLE+="<tr><td>$ZONE</td><td>$FANS</td><td>$NAME</td><td>$SPEED%</td></tr>"$'\n'
+    done
+    ZONE_TABLE="<h2>Fan zones</h2><div class=\"wrap\"><table><tr><th>Zone</th><th>Fans</th><th>Hottest</th><th>Asks for</th></tr>"$'\n'"$ZONE_TABLE</table></div>"
+  fi
   local -r TEMPORARY="$STATUS_PAGE.tmp"
   cat > "$TEMPORARY" 2>/dev/null <<HTML || { print_error "Could not write STATUS_PAGE $STATUS_PAGE"; STATUS_PAGE=""; return 1; }
 <!doctype html>
@@ -1073,6 +1441,7 @@ $CPU_CELLS<div class=card><span>Exhaust</span><b>$EXHAUST°C</b></div>
 </div>
 <h2>Devices</h2><div class="wrap"><table><tr><th>Device</th><th>Group</th><th>°C</th><th>Start</th><th>Critical</th><th>State</th></tr>
 $DEVICE_ROWS</table></div>
+$ZONE_TABLE
 <h2>Recent checks</h2><div class="wrap"><table><tr><th>Time</th><th>Inlet</th><th>CPUs</th><th>Exhaust</th><th>Profile</th><th>Fans</th><th>Comment</th></tr>
 $RECENT_ROWS</table></div>
 <script>if(Date.now()/1000-$NOW>3*$INTERVAL+30)document.getElementById("stale").style.display="block"</script>

@@ -42,27 +42,33 @@ FAN_SPEED                                             = 30
 HIGH_FAN_SPEED                                        = 75
 CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION = 45
 CPU_TEMPERATURE_THRESHOLD                             = 70
-FAN_SPEED_BIAS                                        = 20
-FAN_SPEED_BIAS_SIDE                                   = left
-FAN_SPEED_BIAS_SPLIT                                  = 50
+FAN_SPEED_BIAS                                        = 0
 
 [group hdd]                            # also: nvme, gpu, other
 enabled  = yes
 start    = 40                          # °C where this group starts raising the fans
 critical = 55                          # °C where the fans go to Dell's own profile
+
+[zone rear-left]                       # a place in the server and the fans that cool it
+fans     = 1 2                         # the fans, as the iDRAC numbers them
+bays     = 12 13                       # drives, by bay number (fan-setup --list shows them)
+devices  = cache cache2                # anything else, by name : your names, not mine
+cpus     =                             # CPUs, by number
+bias     = 10                          # optional : extra points at low speed, instead of FAN_SPEED_BIAS
 ```
 
 Rules:
 
 - `[server]` is for people: any `key = value` line is fine there and is shown when the profile loads. `fan N` lines (what each fan cools, as far as you know) and `bays` (how the bay numbers lie on the front) make a profile far more useful to the next person with the same server. Check the bay order by blinking a few disks from the iDRAC (Storage, Physical Disks, Blink), including one in the middle: the corner bays alone fit both row and column order.
-- Sections are `[server]`, `[settings]` and `[group hdd]`, `[group nvme]`, `[group gpu]`, `[group other]`. A `#` starts a comment.
+- Sections are `[server]`, `[settings]`, `[group hdd]`, `[group nvme]`, `[group gpu]`, `[group other]` and any number of `[zone <name>]`. A `#` starts a comment.
 - `[settings]` may only hold the seven settings above. They follow the same rules as in the README: speeds 0 to 100, `FAN_SPEED_BIAS` 0 to 30, `FAN_SPEED_BIAS_SIDE` left or right, `FAN_SPEED_BIAS_SPLIT` 1 to 100, and the CPU start below `CPU_TEMPERATURE_THRESHOLD`.
 - In a group, `enabled` is yes or no, and `start` must be below `critical`, both whole °C.
-- Single devices stay in your `devices.conf`. A profile only sets groups.
+- Single devices stay in your `devices.conf`. A profile only sets groups and zones.
+- A zone needs `fans`, and holds any of `bays`, `devices`, `cpus` (numbers or ranges like `1-2`) and `bias` (0 to 30). Loading a profile with zones replaces the zones in `devices.conf`; one without zones leaves them alone. Bays and CPUs carry over to any server with the same layout; device names are the saving server's own, so check them against `fan-setup --list` after loading. See [Fan zones](README.md#fan-zones) for how they move the fans.
 
 ## Find which fans cool what
 
-Before you set a bias, find out which fans actually cool your hot spot.
+Before you write zones or set a bias, find out which fans actually cool what.
 
 The thorough way is a fan map. Start it, leave it about 4 hours, and read the report in `/config/fan-map/`:
 
@@ -70,14 +76,14 @@ The thorough way is a fan map. Start it, leave it about 4 hours, and read the re
 docker exec -d <container> fan-test map
 ```
 
-It raises each fan, then each pair, three and four of neighbouring fans, logs every temperature, and lists for each device the fewest fans that do most of its cooling. Those are the `fan N` lines of your `[server]` section, and the report is the fifth output for the AI prompt below.
+It raises each fan, then each pair, three and four of neighbouring fans, logs every temperature, and lists for each device the fewest fans that do most of its cooling. Those are your zones and the `fan N` lines of your `[server]` section, and the report is the fifth output for the AI prompt below.
 
 The quick way is a single fan test, which runs on top of the controller and ends on its own:
 
 1. Note the temperature of the hot part (in Unraid, the iDRAC, the status page, or `docker exec <container> fan-setup --list`).
 2. Raise two fans for 10 minutes: `docker exec <container> fan-test on fan 1-2 +40 for 10`
 3. Watch the hot part, and the CPUs. Then try the fans in the middle and at the other end.
-4. The fans that cooled it are your bias side. Write what you saw in `notes`.
+4. The fans that cooled it are that part's zone. Write what you saw in `notes`.
 
 The R730xd profile was made by hand, with the controller stopped, before `fan-test` existed:
 
@@ -117,8 +123,9 @@ cat /config/fan-map/fan-map-*.txt          # 5. optional : a fan map report (fan
 > - `[server]` with `model`, `layout`, `fans`, `fan 1 side` (left or right, facing the front of the server, air flowing front to rear), one `fan N` line per fan saying what it sits in front of (from the chassis layout of this model, marked as a guess unless I tested it), `bays` (how the drive bay numbers lie on the front, marked as a guess unless I blinked the disks to check) and `notes`.
 > - `[settings]` with only these keys, each optional: `FAN_SPEED` (0 to 100, the speed when everything is cool), `HIGH_FAN_SPEED` (0 to 100, above `FAN_SPEED`, the speed at the top of the curve), `CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION` (°C where the curve starts rising), `CPU_TEMPERATURE_THRESHOLD` (°C where the fans go to Dell's own profile, above the start), `FAN_SPEED_BIAS` (0 to 30 percentage points extra on the edge fan of one side, faded out by half way up the curve), `FAN_SPEED_BIAS_SIDE` (left = the fan 1 end, or right), `FAN_SPEED_BIAS_SPLIT` (1 to 100, the share of fans that get a bias).
 > - `[group hdd]`, `[group nvme]`, `[group gpu]`, `[group other]`, each with `enabled` (yes or no), `start` and `critical` (whole °C, start below critical). A device group raises the fans from its `start` the way the CPUs do from theirs, and sends the fans to Dell's profile at `critical`.
+> - Any number of `[zone <name>]` sections: a place in the server and the fans in front of it. Each has `fans` (fan numbers), and any of `bays` (drive bay numbers, from the BAY column of `fan-setup --list`), `devices` (device names from the NAME column), `cpus` (CPU numbers) and `bias` (0 to 30 extra points at low speed for those fans, which replaces `FAN_SPEED_BIAS` there). The hottest member of a zone raises only the zone's fans; anything in no zone raises every fan. Only write a zone from a fan map report or a fan test I ran; a zone from the chassis layout alone goes in as a comment marked as a guess.
 >
-> Rules: never include serial numbers, IP addresses, user names or passwords. Keep `critical` at or below the limit the device publishes (the PUBLISHED column of `fan-setup --list`), and at or below 55 °C for spinning hard drives unless their datasheet says otherwise. Keep `FAN_SPEED` at 20 or more unless I ask for less. Only suggest a bias if I tell you which fans cool my hot spot; otherwise leave `FAN_SPEED_BIAS` out and tell me how to find out (two fans fast, the rest slow, for 10 minutes, then the other end). Explain each number you chose in one short line, and ask me before guessing anything you can't see in my outputs.
+> Rules: never include serial numbers, IP addresses, user names or passwords. Keep `critical` at or below the limit the device publishes (the PUBLISHED column of `fan-setup --list`), and at or below 55 °C for spinning hard drives unless their datasheet says otherwise. Keep `FAN_SPEED` at 20 or more unless I ask for less. Prefer zones to `FAN_SPEED_BIAS`, and only suggest either if I tell you which fans cool what; otherwise leave them out and tell me to run `fan-test map`. Explain each number you chose in one short line, and ask me before guessing anything you can't see in my outputs.
 >
 > First ask me: what runs hot or worries me, whether I care more about noise or temperatures, and whether I know which fans cool which area. Then write the profile in one code block.
 >

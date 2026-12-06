@@ -26,7 +26,7 @@ either way : the other sensors, and every fan control command.
 | `Dell_iDRAC_fan_controller.sh` | Configuration validation, then the monitoring loop |
 | `functions.sh` | Every shared function (94, flat namespace, no modules). `supervisor.sh` keeps two of its own |
 | `constants.sh` | The fixed values everything else is measured against : bounds, thresholds, intervals, column widths, Redfish URIs. The raw IPMI commands are in `functions.sh` |
-| `extra_devices.sh` | Extra devices (drives, NVMe, GPUs) : discovery, `devices.conf`, and the hooks that place them on the CPU fan curve. Off unless `EXTRA_DEVICES=true`. Kept out of `functions.sh` so a fork carrying it merges upstream cleanly |
+| `extra_devices.sh` | Extra devices (drives, NVMe, GPUs) : discovery, `devices.conf`, and the hooks that place them on the CPU fan curve, plus the per-fan work (fan zones, `FAN_SPEED_BIAS`, the fan test) and `STATUS_PAGE`. Off unless `EXTRA_DEVICES=true`. Kept out of `functions.sh` so a fork carrying it merges upstream cleanly |
 | `fan-setup.sh` | The command (`fan-setup` in the image) a user runs inside the container (`docker exec -it`) to discover devices, answer y/n per group, and save or load server profiles. Linked as `fan-test` too, which starts, shows or ends a fan test (`fan-setup --test`), or runs an unattended fan map (`fan-test map`) |
 | `profiles/`, `PROFILE-GUIDE.md` | Shipped server profiles, and the guide (with an AI prompt) to write one |
 | `DECISIONS.md` | The fork's design decisions, why each was made, and what each commit touched. Update it with every change |

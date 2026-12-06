@@ -162,7 +162,7 @@ Dates are when the decision was made (America/Chicago).
 - **Correction, same day:** the first write-up said the front bays ran across the rows. The corner bays (0 top left, 11 bottom right) fit either order, so it was a guess. The iDRAC disk Blink (Storage, Physical Disks, Blink) on bays 0, 2, 5 and 11 lit top left, bottom of column 1, bottom of column 2 and bottom right, which only fits columns. Lesson: blink one middle bay before writing a bay order.
 - **Measured the same day with `fan-test map`** (13 of 18 steps, base 35%, raised 65%): rear left (flex bay, NVMe) = fans 1 and 2; the GPU = fans 4 and 5 (−10.5 °C together), not 3 and 4 as the photo suggested; CPU 1 = fans 2 and 3; CPU 2 = fans 4 and 5; the front drives moved 2 °C or less with any set (weak hints by column: left column fans 1 and 2, then 2 and 3, 4 and 5, and the right column fans 5 and 6). Raising fans 1 to 3 warmed the GPU and CPU 2 by about 4 °C, which is the cost of the left bias seen that morning.
 - The shipped R730xd profile now carries this map: one `fan N` line per fan and a `bays` line in `[server]`, which shows when the profile loads. `PROFILE-GUIDE.md` and its AI prompt ask for the same lines.
-- **Proposed, not agreed yet:** fan zones, where a group or a device drives only its own fans. baddwon asked to test the idea first, which led to the fan test below.
+- **Then:** fan zones, where a place drives only its own fans. baddwon asked to test the idea first, which led to the fan test and the fan map below, and then to fan zones (2026-12-06).
 
 ### 2026-12-05: fan test
 
@@ -200,6 +200,23 @@ Dates are when the decision was made (America/Chicago).
   - The map stops at that same half-way point, for any CPU or device, enabled or only watched, because its numbers mean nothing once the fans follow the curve. It reports the steps it finished.
 - **Fixed with it:** the map's own limit check ran in a subshell and was never seen. It now sets a global.
 
+### 2026-12-06: fan zones
+
+- **Problem:** every device drove every fan. The fan map showed each hot part has its own fans (the flex bay and NVMe: fans 1 and 2 ; the GPU and CPU 2: fans 4 and 5 ; CPU 1: fans 2 and 3), and the static left bias that stood in for this cost the GPU and CPU 2 about 4 °C all the time.
+- **Rejected:**
+  - Groups as zones. Groups are by type and set limits ; a place holds several types (the rear left holds SAS drives and NVMe drives), and the front array spans every fan.
+  - Zones by PCIe slot number. Reading slots needs `dmidecode`, which tiger's image doesn't have, and baddwon wants no new packages. Cards are named instead ; they rarely move.
+- **Chosen** (baddwon chose "Build zones now" on 2026-12-06, after the design of 2026-12-05):
+  - `[zone <name>]` sections in `devices.conf` with `fans`, and any of `bays`, `devices`, `cpus`, `bias`. Drives are placed by bay, so a swapped drive stays in its zone ; a rescan records each drive's `bay` from `/sys/class/sas_device` (no backplane enclosure needed).
+  - Each zone's hottest member goes on the curve with its own limits, through the same hysteresis ; each fan runs at the highest of the curve and its zones. Whatever is in no zone, CPUs included, drives every fan as before. A fan may be in several zones.
+  - A zone's `bias` replaces `FAN_SPEED_BIAS` on its fans, with the same fade.
+  - No fan more than 30 points below the fastest (the slow ones are raised), so air doesn't loop back between neighbours.
+  - Safety unchanged: critical hands every fan to Dell, a missing device raises every fan (zones too), a test's half-way rule counts zones, and a refused single-fan command switches zones off so every member drives every fan again.
+  - What's wrong in a zone (a fan the server doesn't have, an unknown name, a bias over 30) is left out of it, listed at startup and once in the Comment column. The controller never stops over `devices.conf`, which is edited while it runs.
+  - Profiles carry zones. Loading one with zones replaces those in `devices.conf`. The R730xd profile has the three tested zones, the four front columns as "likely" (the front drives moved 2 °C or less in the map), and `FAN_SPEED_BIAS = 0` with a bias of 10 on the rear-left zone only.
+- **Fixed with it:** news from extra devices (a device or zone starting to drive the fans) was lost when the controller wrote its own comment in the same check, such as on the first check. It now waits for the next check.
+- **Changed:** `fan-setup --list` shows a BAY column ; discovery lines gained a ninth field, the bay.
+
 ## What each change touched
 
 Upstream base: tiger's `85731a2`.
@@ -213,12 +230,15 @@ Upstream base: tiger's `85731a2`.
 | `500bdf9` | Bias simplified to amount, side and split | none |
 | "Add server profiles, STATUS_PAGE and DECISIONS.md" | Server profiles, `PROFILE-GUIDE.md`, `STATUS_PAGE`, this file | `Dell_iDRAC_fan_controller.sh` (2 lines), `Dockerfile` (2 lines) |
 | "Add fan-test" | Fan test (`[test]` in `devices.conf`, `fan-test` command), `fan-test map`, the per-fan step shared with the bias, the server map in the R730xd profile | `Dell_iDRAC_fan_controller.sh` (the bias hook renamed, 2 lines), `Dockerfile` (the `fan-test` link, 1 line) |
+| "Fan tests ease off half way up the curve" | The half-way rule for tests and the fan map | none |
+| "Front bays count down the columns" | The R730xd bay order corrected after an iDRAC disk Blink | none |
+| "Add fan zones" | `[zone]` sections, drive bays, zone speeds and bias, the 30-point gap, profiles with zones, the R730xd zones | `README.md` only (docs). No change to tiger's scripts : zones work through the existing hooks |
 
 In total, tiger's two scripts carry a few dozen added lines, all of them hooks that do nothing with `EXTRA_DEVICES` off. Everything else is in our own files.
 
 ## Parked
 
-- **Fan zones (per-group fans):** a group or device drives only its own fans, for example the Arc only fans 3 and 4. Designed (see the map decision above) but waiting on fan tests to show it's worth it.
+- **Confirming the front zones:** a second fan map with the front drives spun up (spin-down set to Never) and longer steps, e.g. `fan-test map base 35 step 15`, overnight.
 - **Light load during a fan map** (baddwon, 2026-12-05): a little steady heat from the CPUs, GPU, memory and drives, and drives kept spun up, so idle parts and spun-down drives give the map real numbers. It can't come from the container, which only reads (no disk access, no extra privileges), so it would be a host-side companion the guide tells people to run alongside the map. Needs a design pass.
 - **NVIDIA and `drivetemp`:** see above.
 - **Offering this upstream:** open an issue on tiger's repo first to ask whether it's wanted.
