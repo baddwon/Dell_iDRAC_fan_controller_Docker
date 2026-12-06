@@ -4,7 +4,13 @@ What changed in this fork of tigerblue77's controller, newest first, on the `ext
 
 **Upgrading** means: pull the image, recreate the container. Anything else an entry needs is under **To upgrade**.
 
-## Unreleased : simpler settings files
+## Unreleased : tidier fan-setup output
+
+### Fixed
+- `fan-setup show devices`: the name column is as wide as the longest name (a GPU's name carries its PCI address), and temperatures line up whether a device shows °C or "idle".
+- `fan-setup load-profile` says which `[tested]` lines are about the model (`base.conf`) and which about the layout, instead of printing "by" and "notes" twice.
+
+## 2026-12-06 : simpler settings files
 
 ### Changed
 - **The settings are five plain files instead of one `devices.conf`**, each with comments at the top saying what every column means: `server.conf` (fans, bays, slots, zones), `groups.conf` (one line per group: `hdd = yes 40 55`), `fans.conf` (one line per zone: `rear-left = fans 1 2 : bias 10`), `devices.list` (one line per device) and `test.state` (a running fan test). See [The settings files](README.md#the-settings-files). The controller keeps them in memory and reads them again only when one changes. A line that makes no sense is left out and named in the log and by `fan-setup check`, instead of being read as a wrong number.

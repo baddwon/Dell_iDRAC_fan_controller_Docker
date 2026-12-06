@@ -639,6 +639,8 @@ function test_the_shipped_profile_loads_its_base_and_prints_its_settings() {
   assert_contains "$OUTPUT" "-e FAN_SPEED_BIAS=0" "the zones replace the side bias"
   assert_contains "$OUTPUT" "-e EXTRA_DEVICES=true"
   assert_contains "$OUTPUT" "layout: 12 x 3.5\" front, 2 x 2.5\" rear flex bay"
+  assert_contains "$OUTPUT" "  model by: baddwon" "the base's [tested] says it is about the model"
+  assert_contains "$OUTPUT" "  layout build: 2 CPUs" "the layout's [tested] says it is about the layout"
   assert_equals "1 2|12 13|6|10" "${EXTRA_ZONE_FANS[rear-left]}|${EXTRA_ZONE_BAYS[rear-left]}|${EXTRA_ZONE_SLOTS[rear-left]}|${EXTRA_ZONE_BIAS[rear-left]}"
   assert_equals "4 5|4|2" "${EXTRA_ZONE_FANS[right-middle]}|${EXTRA_ZONE_SLOTS[right-middle]}|${EXTRA_ZONE_CPUS[right-middle]}"
   assert_equals "3 4 5" "${EXTRA_ZONE_BAYS[front-middle-left]}" "the front columns count down"
@@ -1332,7 +1334,9 @@ function test_slots_and_zones_are_set_by_name_and_place() {
   assert_contains "$(run_fan_setup show slots)" "slot 6   0000:82:01.0 0000:82:00.0"
   assert_contains "$(run_fan_setup show slots)" "no slot  0000:84:00.0                 i915 (0000:84:00.0)"
   assert_contains "$(run_fan_setup show fans)" "fan 2   rear-left +10"
-  assert_contains "$(run_fan_setup show devices)" "flex2       hdd   hdd        bay 12"
+  local -r DEVICES=$(run_fan_setup show devices)
+  assert_contains "$DEVICES" "flex2            hdd   hdd        bay 12" "the name column fits the longest name"
+  assert_contains "$DEVICES" "i915 (0000:84:00.0) gpu   gpu" "the longest name keeps its row in line"
 
   assert_contains "$(run_fan_setup zone rear-left delete)" "Deleted zone rear-left"
   assert_contains "$(run_fan_setup slot 6 delete)" "Deleted slot 6"

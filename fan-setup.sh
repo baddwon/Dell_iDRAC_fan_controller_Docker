@@ -141,6 +141,16 @@ function profile_value() {
   read_profile "$1" | awk -F'|' -v S="$2" -v K="$3" '$1 == S && $2 == K { V = $3 } END { print V }'
 }
 
+# The [tested] lines of one profile file, each led by LABEL. Usage : print_tested LABEL FILE
+function print_tested() {
+  local -r LABEL="$1"
+  local SECTION KEY VALUE NOTE
+  while IFS='|' read -r SECTION KEY VALUE NOTE; do
+    [ "$SECTION" == tested ] && [ -n "$VALUE" ] && echo "  ${LABEL:+$LABEL }$KEY: $VALUE"
+  done <<< "$(read_config_lines "$2")"
+  return 0
+}
+
 function list_profiles() {
   local FILE NAME MODEL LAYOUT FOUND=false
   while IFS= read -r FILE; do
@@ -236,7 +246,7 @@ function load_profile() {
     return 1
   fi
   load_setup || return 1
-  local BASE SECTION KEY VALUE NOTE PROBLEM WORD LINE ERRORS="" SETTINGS="" TESTED=""
+  local BASE SECTION KEY VALUE NOTE PROBLEM WORD LINE ERRORS="" SETTINGS=""
   BASE=$(profile_base_file "$FILE")
   [ -z "$BASE" ] || [ -r "$BASE" ] || ERRORS+="  [server] base : there is no $BASE"$'\n'
   local -a LINES=()
@@ -278,7 +288,7 @@ function load_profile() {
         if [[ " $PROFILE_SETTINGS " == *" $KEY "* ]]; then SETTINGS+="  -e $KEY=$VALUE"$'\n'
         else PROBLEM="$KEY is not a setting a profile may carry ($PROFILE_SETTINGS)"; fi
         ;;
-      tested) [ -n "$VALUE" ] && TESTED+="  $KEY: $VALUE"$'\n' ;;
+      tested) ;;
       *) PROBLEM="[$SECTION] is not a profile section (server, fans, bays, slots, zones, zone fans, groups, settings, tested)" ;;
     esac
     if [ -n "$PROBLEM" ]; then ERRORS+="  [$SECTION] $KEY : $PROBLEM"$'\n'; continue; fi
@@ -327,7 +337,8 @@ function load_profile() {
   echo "Loaded $(profile_name "$FILE") ($FILE)"
   local -r LAYOUT=$(profile_value "$FILE" server layout)
   [ -n "$LAYOUT" ] && echo "  layout: $LAYOUT"
-  [ -n "$TESTED" ] && printf "%s" "$TESTED"
+  [ -n "$BASE" ] && print_tested model "$BASE"
+  print_tested "${BASE:+layout}" "$FILE"
   local -r THIS_MODEL=$(this_server_model)
   if [ -n "$THIS_MODEL" ] && [ -n "${SERVER_SETTING[model]}" ] && [ "${THIS_MODEL,,}" != "${SERVER_SETTING[model],,}" ]; then
     echo "Note: this profile was made on a ${SERVER_SETTING[model]}, this server is a $THIS_MODEL."
@@ -491,17 +502,24 @@ function show_groups() {
 function show_devices() {
   resolve_fan_zones_for_display
   echo "Devices (devices.list) : where each one is, and what it follows"
-  printf "  %-14s %-5s %-10s %-22s %5s %-4s %6s %9s  %s\n" NAME TYPE GROUP PLACE NOW USE START CRITICAL ZONE
-  local ID ENABLED START CRITICAL TEMPERATURE NAME
+  local ID ENABLED START CRITICAL TEMPERATURE NAME WIDTH=4
+  local -A SHOWN_NAME=()
+  for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+    NAME=${EXTRA_DEVICE_NAME[$ID]}
+    [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ] || NAME+=" (missing)"
+    SHOWN_NAME[$ID]=$NAME
+    (( ${#NAME} > WIDTH )) && WIDTH=${#NAME}
+  done
+  # printf pads by bytes and ° takes two, so a column of °C values is given one byte more than its title
+  printf "  %-*s %-5s %-10s %-22s %5s %-4s %5s %8s  %s\n" "$WIDTH" NAME TYPE GROUP PLACE NOW USE START CRITICAL ZONE
   for ID in $(sorted_device_ids); do
     IFS="|" read -r ENABLED START CRITICAL <<< "$(extra_device_settings "$ID")"
     TEMPERATURE=$(read_extra_device_temperature "$ID")
-    [[ "$TEMPERATURE" =~ ^[0-9]+$ ]] && TEMPERATURE+="°C"
-    NAME=${EXTRA_DEVICE_NAME[$ID]}
-    [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ] || NAME+=" (missing)"
+    if [[ "$TEMPERATURE" =~ ^[0-9]+$ ]]; then printf -v TEMPERATURE "%6s" "$TEMPERATURE°C"
+    else printf -v TEMPERATURE "%5s" "${TEMPERATURE:--}"; fi
     [ -n "${EXTRA_DEVICE_ENABLED[$ID]:-}${EXTRA_DEVICE_START[$ID]:-}${EXTRA_DEVICE_CRITICAL[$ID]:-}" ] && ENABLED+="*"
-    printf "  %-14s %-5s %-10s %-22s %5s %-4s %6s %9s  %s\n" "$NAME" "${EXTRA_DEVICE_TYPE[$ID]}" "${EXTRA_DEVICE_GROUP[$ID]}" \
-      "$(device_place "$ID")" "${TEMPERATURE:--}" "$ENABLED" "${START:+${START}°C}" "${CRITICAL:+${CRITICAL}°C}" "${EXTRA_DEVICE_ZONES[$ID]:-every fan}"
+    printf "  %-*s %-5s %-10s %-22s %s %-4s %6s %9s  %s\n" "$WIDTH" "${SHOWN_NAME[$ID]}" "${EXTRA_DEVICE_TYPE[$ID]}" "${EXTRA_DEVICE_GROUP[$ID]}" \
+      "$(device_place "$ID")" "$TEMPERATURE" "$ENABLED" "${START:+${START}°C}" "${CRITICAL:+${CRITICAL}°C}" "${EXTRA_DEVICE_ZONES[$ID]:-every fan}"
   done
   echo "  * settings of its own in devices.list"
 }
