@@ -944,6 +944,7 @@ function test_no_fan_runs_more_than_30_points_below_the_fastest() {
   given_six_fans_on_the_curve
   given_zones "[zone hot]" "fans = 1 2"
   resolve_fan_zones
+  # shellcheck disable=SC2154 # an associative array declared in extra_devices.sh, keyed by zone name
   FAN_ZONE_SPEED[hot]=95
   compute_per_fan_speeds 50
   assert_equals "95 95 65 65 65 65" "$EXTRA_DEVICES_FAN_SPEEDS"
@@ -988,4 +989,115 @@ function test_the_status_page_shows_the_zones() {
   run_controller "$CONTROLLER_TEMPERATURE_LINE_PATTERN" 2 > /dev/null
 
   assert_contains "$(cat "$STATUS_PAGE")" "<tr><td>rear-left</td><td>1 2</td><td>frigate 45°C</td><td>62%</td></tr>"
+}
+
+# --- starting from a profile or from nothing, --ai-prompt, --check (fan-setup.sh) --------------------
+
+function given_the_model() {
+  mkdir -p "$EXTRA_DEVICES_SYS_ROOT/class/dmi/id"
+  echo "$1" > "$EXTRA_DEVICES_SYS_ROOT/class/dmi/id/product_name"
+}
+
+function test_the_first_run_offers_the_profile_made_on_this_model() {
+  given_the_r730xd
+  given_the_model "PowerEdge R730xd"
+  given_six_fans
+
+  local -r OUTPUT=$(printf 'y\ny\ny\ny\ny\n' | run_fan_setup)
+  load_devices_conf
+
+  assert_contains "$OUTPUT" "Profile dell-r730xd-12lff-flexbay fits this PowerEdge R730xd"
+  assert_contains "$OUTPUT" "Group limits and 7 fan zones"
+  assert_equals "7" "${#EXTRA_ZONE_NAMES[@]}" "the profile's zones are in devices.conf"
+  assert_equals "50 70" "${EXTRA_GROUP_START[nvme]} ${EXTRA_GROUP_CRITICAL[nvme]}" "the group questions came after, with the profile's limits"
+  assert_contains "$OUTPUT" "start 50°C, critical 70°C"
+}
+
+function test_the_first_run_says_how_to_build_a_profile_when_none_fits() {
+  given_the_r730xd
+  given_the_model "PowerEdge R640"
+  given_six_fans
+
+  local -r OUTPUT=$(printf 'y\ny\ny\ny\ny\n' | run_fan_setup)
+
+  assert_contains "$OUTPUT" "No profile matches this server (PowerEdge R640, 6 fans)."
+  assert_contains "$OUTPUT" "fan-setup --ai-prompt"
+  assert_contains "$OUTPUT" "fan-test map"
+  assert_not_contains "$OUTPUT" "Load its group limits"
+}
+
+function test_a_profile_for_another_fan_count_is_not_offered() {
+  source "$REPO_ROOT/fan-setup.sh" --source-only 2>/dev/null || true
+  PROFILES_SHIPPED="$REPO_ROOT/profiles"
+
+  assert_equals "dell-r730xd-12lff-flexbay" "$(matching_profiles "PowerEdge R730xd" 6)"
+  assert_equals "" "$(matching_profiles "PowerEdge R730xd" 4)"
+  assert_equals "dell-r730xd-12lff-flexbay" "$(matching_profiles "PowerEdge R730xd" 0)" "an iDRAC that did not answer rules nothing out"
+}
+
+function test_the_ai_prompt_carries_the_server_facts_but_no_serial_numbers() {
+  given_the_r730xd
+  given_the_model "PowerEdge R730xd"
+  given_six_fans
+  rescan_extra_devices > /dev/null
+
+  local -r OUTPUT=$(run_fan_setup --ai-prompt)
+
+  assert_contains "$OUTPUT" "My server:"
+  assert_contains "$OUTPUT" "Model: PowerEdge R730xd"
+  assert_contains "$OUTPUT" "Fan6 RPM"
+  assert_contains "$OUTPUT" "frigate"
+  assert_contains "$OUTPUT" "No fan map yet."
+  assert_not_contains "$OUTPUT" "S0M42EC0"
+  assert_not_contains "$OUTPUT" "PHLJ2530000V2P0BGN"
+}
+
+function test_the_check_says_what_is_right_and_what_to_fix() {
+  given_the_r730xd
+  given_the_model "PowerEdge R730xd"
+  given_six_fans
+  rescan_extra_devices > /dev/null
+  run_fan_setup --load-profile dell-r730xd-12lff-flexbay > /dev/null
+
+  local OUTPUT
+  OUTPUT=$(EXTRA_DEVICES=true HIGH_FAN_SPEED=75 FAN_SPEED=30 run_fan_setup --check)
+
+  assert_contains "$OUTPUT" "OK   iDRAC answers and reports 6 fans"
+  assert_contains "$OUTPUT" "OK   fan zones:"
+  assert_contains "$OUTPUT" "rear-left: fans 1 2, bias +10"
+  assert_contains "$OUTPUT" "profiles for this model: dell-r730xd-12lff-flexbay"
+  assert_contains "$OUTPUT" "No problems found"
+
+  OUTPUT=$(EXTRA_DEVICES=false run_fan_setup --check)
+  assert_contains "$OUTPUT" "!!   EXTRA_DEVICES is not true"
+  assert_contains "$OUTPUT" "!!   HIGH_FAN_SPEED is not set"
+  assert_contains "$OUTPUT" "!!   fan zones:"
+  assert_contains "$OUTPUT" "3 to fix"
+}
+
+function test_checking_the_fans_raises_fan_1_and_always_ends_the_test() {
+  given_the_r730xd
+  rescan_extra_devices > /dev/null
+  source "$REPO_ROOT/fan-setup.sh" --source-only 2>/dev/null || true
+  CHECK_FANS_WAIT_SECONDS=0
+  # read_fan_rpms runs in a $(...) : the first reading leaves a mark on disk for the second
+  local -r READ_ONCE="$TEST_TEMPORARY_DIRECTORY/read-once"
+  # shellcheck disable=SC2329 # check_fans calls it
+  function read_fan_rpms() {
+    if [ -e "$READ_ONCE" ]; then echo "9600 6500 6400"; else touch "$READ_ONCE"; echo "6400 6400 6400"; fi
+  }
+
+  local OUTPUT
+  OUTPUT=$(check_fans)
+  load_devices_conf
+  assert_contains "$OUTPUT" "OK : fan 1 rose on its own"
+  assert_contains "$OUTPUT" "fan 1: 6400 -> 9600 RPM"
+  assert_equals "no" "$FAN_TEST_ENABLED" "the test is off afterwards"
+
+  # shellcheck disable=SC2329 # check_fans calls it
+  function read_fan_rpms() { echo "6400 6400 6400"; }
+  OUTPUT=$(check_fans)
+  load_devices_conf
+  assert_contains "$OUTPUT" "Fan 1 did not rise on its own"
+  assert_equals "no" "$FAN_TEST_ENABLED"
 }

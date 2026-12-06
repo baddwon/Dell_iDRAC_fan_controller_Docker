@@ -1,6 +1,6 @@
 # Fan profile guide
 
-A **fan profile** is one small text file that holds a tested fan setup for one kind of server: the curve, the fan speed bias, and the temperature limits for drives, NVMe and GPUs. You can save yours, load someone else's, or have an AI assistant write one for you.
+A **fan profile** is one small text file that holds a tested fan setup for one kind of server: the curve, the temperature limits for drives, NVMe and GPUs, the fan zones (which fans cool which place), and the fan speed bias. You can save yours, load someone else's, or have an AI assistant write one for you.
 
 Profiles only work with `EXTRA_DEVICES=true`. They never hold serial numbers, passwords or addresses, so they are safe to share.
 
@@ -8,7 +8,7 @@ Profiles only work with `EXTRA_DEVICES=true`. They never hold serial numbers, pa
 
 **Left and right are as you face the front of the server**, with air flowing from the front to the rear.
 
-The controller only knows fan numbers. `FAN_SPEED_BIAS_SIDE=left` means "the fan 1 end", so every profile records which physical side fan 1 is on (`fan 1 side`). On most Dell rack servers fan 1 is on the left, but check yours (see [Find which fans cool what](#find-which-fans-cool-what)).
+The controller only knows fan numbers. Zones name fans by number, and `FAN_SPEED_BIAS_SIDE=left` means "the fan 1 end", so every profile records which physical side fan 1 is on (`fan 1 side`). On most Dell rack servers fan 1 is on the left, but check yours (see [Starting from nothing](#starting-from-nothing)).
 
 ## Commands
 
@@ -16,9 +16,11 @@ The controller only knows fan numbers. `FAN_SPEED_BIAS_SIDE=left` means "the fan
 | --- | --- |
 | `docker exec <container> fan-setup --profiles` | List the profiles you saved and the ones that come with the image |
 | `docker exec <container> fan-setup --save-profile <name>` | Save your current setup to `/config/profiles/<name>.conf`. Then fill in its `[server]` lines |
-| `docker exec <container> fan-setup --load-profile <name or file>` | Write the profile's group limits to `devices.conf`, and print the settings to put in your container template |
+| `docker exec <container> fan-setup --load-profile <name or file>` | Write the profile's group limits and zones to `devices.conf`, and print the settings to put in your container template |
 | `docker exec <container> fan-test on fan <N> <+X or X> for <minutes>` | Nudge or hold single fans for a while, to find which fans cool what |
 | `docker exec -d <container> fan-test map` | Test every fan and neighbouring set of fans on its own, and report which fans cool which device |
+| `docker exec <container> fan-setup --check` | Check what the container sees: the fans, CPUs, devices and bays, Unraid's readings, your zones, and a matching profile. `--check fans` also proves single fans can be set |
+| `docker exec <container> fan-setup --ai-prompt` | Print a prompt for an AI assistant with your server's details filled in |
 
 A loaded profile's group limits take effect on the next check. Its `[settings]` are container settings, so put them in your template (or `docker run -e ...`) and recreate the container: a profile can't change them from inside the container. A profile is checked before anything is written, and a bad one changes nothing.
 
@@ -66,75 +68,65 @@ Rules:
 - Single devices stay in your `devices.conf`. A profile only sets groups and zones.
 - A zone needs `fans`, and holds any of `bays`, `devices`, `cpus` (numbers or ranges like `1-2`) and `bias` (0 to 30). Loading a profile with zones replaces the zones in `devices.conf`; one without zones leaves them alone. Bays and CPUs carry over to any server with the same layout; device names are the saving server's own, so check them against `fan-setup --list` after loading. See [Fan zones](README.md#fan-zones) for how they move the fans.
 
-## Find which fans cool what
+## Starting from nothing
 
-Before you write zones or set a bias, find out which fans actually cool what.
+No profile for your server yet? `fan-setup` says so on its first run, and `fan-setup --check` lists what the container sees. Build one in this order. Each step is a few minutes except the map.
 
-The thorough way is a fan map. Start it, leave it about 4 hours, and read the report in `/config/fan-map/`:
+### 1. Find fan 1, and the order of the fans
+
+The controller only knows fan numbers. Find out where they sit:
+
+```bash
+docker exec <container> fan-test on fan 1 +40 for 3
+```
+
+Fan 1 spins up for 3 minutes. Watch its RPM in the iDRAC (Hardware, Fans), or open the lid and look, listen or feel. Note which side it's on, facing the front. Most Dell rack servers number fans 1 to 6 from left to right, and print the numbers on the fan cage. Write it in the profile as `fan 1 side = left`.
+
+### 2. Find how the bays are numbered
+
+```bash
+docker exec <container> fan-setup --list
+```
+
+The BAY column is each drive's bay as its SAS controller numbers it. To see where a number sits on the front, blink a few drives from the iDRAC (Storage, Physical Disks, select the drives, Blink), **including one in the middle**: the corner bays alone fit both "across the rows" and "down the columns". On the R730xd's 12-bay front, the numbers count down the columns. Write it in the profile as a `bays` line.
+
+### 3. Find where the cards sit
+
+GPUs, NVMe carriers and network cards sit in risers, behind particular fans. The diagram on the inside of the lid shows the risers and slots. On the host, [`tools/map-server.sh`](tools/map-server.sh) lists every PCIe slot with the card in it (the container can't read slot numbers). A card with no temperature sensor still needs air: note which fans sit in front of it, and keep `FAN_SPEED` high enough for it.
+
+### 4. Map which fans cool what
 
 ```bash
 docker exec -d <container> fan-test map
 ```
 
-It raises each fan, then each pair, three and four of neighbouring fans, logs every temperature, and lists for each device the fewest fans that do most of its cooling. Those are your zones and the `fan N` lines of your `[server]` section, and the report is the fifth output for the AI prompt below.
+It holds every fan at 30%, raises each fan alone, then neighbouring pairs, threes and fours, for 8 minutes each with a rest in between, about 4 hours on a 6-fan server. Every 30 seconds it logs every temperature to `/config/fan-map/fan-map-<date>.csv`, and at the end writes `fan-map-<date>.txt`: how far each reading moved in each step, and for each device the fewest fans that did most of its cooling. Those are your zones.
 
-The quick way is a single fan test, which runs on top of the controller and ends on its own:
+- Keep the drives spun up during the map (on Unraid: Spin Up, and set the spin-down delay to Never until it ends). A cold drive gives no numbers.
+- It stops on its own if anything reaches half way from its start to its critical temperature, and always leaves the fans back to normal. `fan-test off` stops it early.
+- `fan-test map plan` shows the steps and the time without starting. `step 15` makes each step longer, for slow-changing hard drives.
 
-1. Note the temperature of the hot part (in Unraid, the iDRAC, the status page, or `docker exec <container> fan-setup --list`).
-2. Raise two fans for 10 minutes: `docker exec <container> fan-test on fan 1-2 +40 for 10`
-3. Watch the hot part, and the CPUs. Then try the fans in the middle and at the other end.
-4. The fans that cooled it are that part's zone. Write what you saw in `notes`.
+For one quick question instead (does fan 4 cool the GPU?), a single test runs on top of the controller and ends on its own: `fan-test on fan 4 +40 for 15`, and watch the part.
 
-The R730xd profile was made by hand, with the controller stopped, before `fan-test` existed:
+### 5. Write the profile
 
-1. Stop the controller and note the temperature of the hot part.
-2. Set two fans fast and the rest slow for 10 minutes. Fan N is identifier N - 1, so fans 1 and 2 are `0x00` and `0x01`, and 0x46 is 70%, 0x1e is 30%:
+Either let an AI assistant write it from everything above (next section), or save your setup and fill it in by hand:
 
-   ```bash
-   ipmitool -I lanplus -H <idrac> -U <user> -P <password> raw 0x30 0x30 0x01 0x00            # manual control
-   ipmitool -I lanplus -H <idrac> -U <user> -P <password> raw 0x30 0x30 0x02 0xff 0x1e       # every fan 30%
-   ipmitool -I lanplus -H <idrac> -U <user> -P <password> raw 0x30 0x30 0x02 0x00 0x46       # fan 1 70%
-   ipmitool -I lanplus -H <idrac> -U <user> -P <password> raw 0x30 0x30 0x02 0x01 0x46       # fan 2 70%
-   ```
+```bash
+docker exec <container> fan-setup --save-profile <name>
+```
 
-3. Watch the hot part. Then try the fans at the other end. Hand the fans back to Dell when you're done: `raw 0x30 0x30 0x01 0x01`.
-4. The end that cooled it is your bias side. Write what you saw in `notes`.
-
-Don't leave the fans slow and unattended while you test: stop if anything passes its critical temperature.
+Add a `[zone]` for each place the map found (see [The format](#the-format)), fill in the `[server]` lines, and load it back to check it: `fan-setup --load-profile <name>`.
 
 ## Let an AI assistant write your profile
 
-Copy everything from **"Prompt"** below into ChatGPT, Claude or any other assistant, then paste the command outputs where it says so (the fan map report too, if you ran one).
-
-The commands, run on the server (or with `-I lanplus -H <idrac> -U <user> -P <password>` from elsewhere):
-
 ```bash
-ipmitool fru                          # 1. what the server is (remove serial numbers if you like)
-ipmitool sdr type fan                 # 2. the fans
-ipmitool sdr type temperature         # 3. CPU, inlet and exhaust temperatures
-docker exec <container> fan-setup --list   # 4. the drives, NVMe and GPUs this container sees
-cat /config/fan-map/fan-map-*.txt          # 5. optional : a fan map report (fan-test map), inside the container
+docker exec <container> fan-setup --ai-prompt
 ```
 
-### Prompt
+prints one block to copy into ChatGPT, Claude or any other assistant: the prompt, and everything the container knows about your server, already filled in. That's the model, the fans and temperature sensors the iDRAC reports, every drive, NVMe and GPU with its bay, limits and temperature, your zones so far, and your latest fan map report. Serial numbers are left out. The assistant asks you a few questions, tells you what it knows of your chassis and what to check, then writes the profile.
 
-> You are helping me write a fan profile for the Dell iDRAC fan controller (Docker image with `EXTRA_DEVICES=true`). A profile is an INI-style text file with these sections, and nothing else:
->
-> - `[server]` with `model`, `layout`, `fans`, `fan 1 side` (left or right, facing the front of the server, air flowing front to rear), one `fan N` line per fan saying what it sits in front of (from the chassis layout of this model, marked as a guess unless I tested it), `bays` (how the drive bay numbers lie on the front, marked as a guess unless I blinked the disks to check) and `notes`.
-> - `[settings]` with only these keys, each optional: `FAN_SPEED` (0 to 100, the speed when everything is cool), `HIGH_FAN_SPEED` (0 to 100, above `FAN_SPEED`, the speed at the top of the curve), `CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION` (°C where the curve starts rising), `CPU_TEMPERATURE_THRESHOLD` (°C where the fans go to Dell's own profile, above the start), `FAN_SPEED_BIAS` (0 to 30 percentage points extra on the edge fan of one side, faded out by half way up the curve), `FAN_SPEED_BIAS_SIDE` (left = the fan 1 end, or right), `FAN_SPEED_BIAS_SPLIT` (1 to 100, the share of fans that get a bias).
-> - `[group hdd]`, `[group nvme]`, `[group gpu]`, `[group other]`, each with `enabled` (yes or no), `start` and `critical` (whole °C, start below critical). A device group raises the fans from its `start` the way the CPUs do from theirs, and sends the fans to Dell's profile at `critical`.
-> - Any number of `[zone <name>]` sections: a place in the server and the fans in front of it. Each has `fans` (fan numbers), and any of `bays` (drive bay numbers, from the BAY column of `fan-setup --list`), `devices` (device names from the NAME column), `cpus` (CPU numbers) and `bias` (0 to 30 extra points at low speed for those fans, which replaces `FAN_SPEED_BIAS` there). The hottest member of a zone raises only the zone's fans; anything in no zone raises every fan. Only write a zone from a fan map report or a fan test I ran; a zone from the chassis layout alone goes in as a comment marked as a guess.
->
-> Rules: never include serial numbers, IP addresses, user names or passwords. Keep `critical` at or below the limit the device publishes (the PUBLISHED column of `fan-setup --list`), and at or below 55 °C for spinning hard drives unless their datasheet says otherwise. Keep `FAN_SPEED` at 20 or more unless I ask for less. Prefer zones to `FAN_SPEED_BIAS`, and only suggest either if I tell you which fans cool what; otherwise leave them out and tell me to run `fan-test map`. Explain each number you chose in one short line, and ask me before guessing anything you can't see in my outputs.
->
-> First ask me: what runs hot or worries me, whether I care more about noise or temperatures, and whether I know which fans cool which area. Then write the profile in one code block.
->
-> My outputs:
->
-> 1. `ipmitool fru`: (paste here)
-> 2. `ipmitool sdr type fan`: (paste here)
-> 3. `ipmitool sdr type temperature`: (paste here)
-> 4. `fan-setup --list`: (paste here)
+The prompt on its own is [`profiles/AI-PROMPT.md`](profiles/AI-PROMPT.md), if you'd rather paste the outputs yourself. Under "My server:", paste `ipmitool fru` (serial lines removed), `ipmitool sdr type fan`, `ipmitool sdr type temperature`, `fan-setup --list`, and the fan map report if you ran one.
 
 Save the result as `<your appdata folder>/profiles/<name>.conf` (for example `dell-r730xd-12lff-flexbay.conf`) and load it with `docker exec <container> fan-setup --load-profile <name>`. If it's wrong, the load tells you what and changes nothing.
 

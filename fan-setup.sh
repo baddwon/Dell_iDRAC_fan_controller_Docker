@@ -9,6 +9,9 @@
 #   docker exec -it <container> fan-setup            find devices, then answer y/n per group
 #   docker exec -it <container> fan-setup --rescan   only find new or removed devices
 #   docker exec -it <container> fan-setup --list     show what is found right now, change nothing
+#   docker exec <container> fan-setup --check         check the setup line by line, change nothing
+#   docker exec <container> fan-setup --check fans    raise fan 1 for 2 minutes to prove single fans can be set
+#   docker exec <container> fan-setup --ai-prompt     a prompt for an AI assistant to write this server's profile
 #   docker exec <container> fan-setup --profiles                  list the server profiles to load
 #   docker exec <container> fan-setup --save-profile <name>       save this setup as a profile
 #   docker exec <container> fan-setup --load-profile <name|file>  apply a profile's limits, print its settings
@@ -27,13 +30,16 @@ APP_DIRECTORY="${APP_DIRECTORY%/*}"
 # shellcheck source=extra_devices.sh
 source "$APP_DIRECTORY/extra_devices.sh"
 
+# The devices found, one per line. "--without-ids" leaves out the ID column, which holds serial numbers
 function print_discovered_devices() {
-  printf "  %-34s %-6s %-22s %-24s %8s %9s %4s\n" "ID" "GROUP" "NAME" "MODEL" "NOW" "PUBLISHED" "BAY"
+  local ID_COLUMN="%-34s "
+  [ "${1:-}" == "--without-ids" ] && ID_COLUMN="%.0s"
+  printf "  $ID_COLUMN%-6s %-22s %-24s %8s %9s %4s\n" "ID" "GROUP" "NAME" "MODEL" "NOW" "PUBLISHED" "BAY"
   local ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY
   while IFS='|' read -r ID GROUP NAME MODEL SOURCE CRITICAL START TEMPERATURE BAY; do
     [ -n "$ID" ] || continue
     [[ "$TEMPERATURE" =~ ^[0-9]+$ ]] && TEMPERATURE="${TEMPERATURE}°C"
-    printf "  %-34s %-6s %-22s %-24s %8s %9s %4s\n" "$ID" "$GROUP" "${NAME:0:22}" "${MODEL:0:24}" "${TEMPERATURE:--}" "${CRITICAL:+${CRITICAL}°C}" "${BAY:--}"
+    printf "  $ID_COLUMN%-6s %-22s %-24s %8s %9s %4s\n" "$ID" "$GROUP" "${NAME:0:22}" "${MODEL:0:24}" "${TEMPERATURE:--}" "${CRITICAL:+${CRITICAL}°C}" "${BAY:--}"
   done <<< "$(discover_extra_devices)"
 }
 
@@ -622,6 +628,315 @@ function map_report() {
   echo "spinning drives, so a longer step (fan-test map step 15) gives clearer numbers for them."
 }
 
+# --- starting from a profile, or from nothing ------------------------------------------------------
+# The first run offers a profile made on the same model. When there is none, it says how to build one :
+# by hand (PROFILE-GUIDE.md), or with an AI assistant fed by "fan-setup --ai-prompt"
+
+function this_server_model() {
+  read_trimmed "$EXTRA_DEVICES_SYS_ROOT/class/dmi/id/product_name"
+}
+
+# How many fans the iDRAC reports, counted the way the controller counts them : 0 when it can't be asked
+function count_idrac_fans() {
+  map_ipmitool sdr type fan 2>/dev/null | grep -c 'RPM' || true
+}
+
+# The profiles made on MODEL with FANS fans (or not saying how many), one name per line, saved ones first
+function matching_profiles() {
+  local -r MODEL="$1" FANS="$2"
+  [ -n "$MODEL" ] || return 0
+  local DIRECTORY FILE NAME PROFILE_MODEL PROFILE_FANS NAMES_SEEN=" "
+  for DIRECTORY in "$PROFILES_SAVED" "$PROFILES_SHIPPED"; do
+    for FILE in "$DIRECTORY"/*.conf; do
+      [ -f "$FILE" ] || continue
+      NAME=$(basename "$FILE" .conf)
+      [[ "$NAMES_SEEN" == *" $NAME "* ]] && continue
+      NAMES_SEEN+="$NAME "
+      PROFILE_MODEL=$(read_profile "$FILE" | sed -n 's/^server|model|//p')
+      PROFILE_FANS=$(read_profile "$FILE" | sed -n 's/^server|fans|//p')
+      [ "${PROFILE_MODEL,,}" == "${MODEL,,}" ] || continue
+      [ -z "$PROFILE_FANS" ] || [ "$FANS" == 0 ] || [ "$PROFILE_FANS" == "$FANS" ] || continue
+      echo "$NAME"
+    done
+  done
+}
+
+function print_how_to_build_a_profile() {
+  cat <<'HOW'
+Without a profile, every enabled device drives every fan. That is safe : a profile's fan zones only let
+the server run quieter, by raising just the fans in front of what is warm. Two ways to build one, both
+in PROFILE-GUIDE.md :
+
+  With an AI assistant
+    docker exec <container> fan-setup --ai-prompt
+    prints one block to paste into any AI chat : what a profile is, and this server's fans, sensors
+    and devices (no serial numbers). The assistant asks what it can't see, then writes the profile.
+
+  By hand
+    1. Which side is fan 1 :  docker exec <container> fan-test on fan 1 +40 for 3   (listen, or watch the iDRAC)
+    2. Where the drives are : docker exec <container> fan-setup --list   (BAY column), then blink a
+                              middle drive from the iDRAC to learn the bay order
+    3. Where the cards are :  bash tools/map-server.sh on the host (from the repository), and the
+                              diagram under the lid
+    4. Which fans cool what : docker exec -d <container> fan-test map   (about 4 hours, unattended)
+    5. Write [zone] sections in devices.conf, then : docker exec <container> fan-setup --save-profile <name>
+
+  Check the result any time with : docker exec <container> fan-setup --check
+HOW
+}
+
+# First run : offers each profile made on this model, and loads the one taken. Says how to build one
+# when there is none
+function offer_a_profile() {
+  local -r MODEL=$(this_server_model)
+  local -r FANS=$(count_idrac_fans)
+  local -a MATCHES=()
+  mapfile -t MATCHES < <(matching_profiles "$MODEL" "$FANS")
+  echo ""
+  if (( ${#MATCHES[@]} == 0 )); then
+    echo "No profile matches this server (${MODEL:-model unknown}, $FANS fans)."
+    print_how_to_build_a_profile
+    return 0
+  fi
+  local NAME FILE LAYOUT ZONES ANSWER
+  for NAME in "${MATCHES[@]}"; do
+    FILE=$(find_profile "$NAME")
+    LAYOUT=$(read_profile "$FILE" | sed -n 's/^server|layout|//p')
+    ZONES=$(read_profile "$FILE" | cut -d'|' -f1 | grep '^zone ' | sort -u | wc -l)
+    echo "Profile $NAME fits this $MODEL${LAYOUT:+ : $LAYOUT}"
+    read -r -p "  Load its group limits and $ZONES fan zones? [y/n] " ANSWER
+    if [[ "$ANSWER" =~ ^(y|Y|yes)$ ]]; then
+      load_profile "$NAME" | sed 's/^/  /'
+      return 0
+    fi
+  done
+  echo "No profile loaded."
+  print_how_to_build_a_profile
+}
+
+# "fan-setup --ai-prompt" : the prompt in profiles/AI-PROMPT.md, then this server's facts, with no
+# serial number, address or password
+function print_ai_prompt() {
+  local -r PROMPT="$APP_DIRECTORY/profiles/AI-PROMPT.md"
+  [ -r "$PROMPT" ] || { echo "No $PROMPT in this container"; return 1; }
+  cat "$PROMPT"
+  echo ""
+  echo "Model: $(this_server_model)"
+  echo "CPUs: $(grep '^physical id' /proc/cpuinfo 2>/dev/null | sort -u | wc -l)"
+  echo ""
+  echo "Fans (ipmitool sdr type fan):"
+  map_ipmitool sdr type fan 2>/dev/null | sed 's/^/  /'
+  echo ""
+  echo "Temperature sensors (ipmitool sdr type temperature):"
+  map_ipmitool sdr type temperature 2>/dev/null | sed 's/^/  /'
+  echo ""
+  echo "Devices this container reads (NOW is the temperature now, PUBLISHED the limit the device gives):"
+  print_discovered_devices --without-ids
+  local KEY GROUP
+  echo ""
+  echo "Container settings now:"
+  for KEY in $PROFILE_SETTINGS MONITORING_ONLY_MODE; do
+    [ -n "${!KEY:-}" ] && echo "  $KEY=${!KEY}"
+  done
+  if load_devices_conf 2> /dev/null; then
+    echo ""
+    echo "Groups now:"
+    for GROUP in $EXTRA_DEVICE_GROUPS; do
+      [ -n "${EXTRA_GROUP_START[$GROUP]:-}" ] || continue
+      echo "  $GROUP: enabled ${EXTRA_GROUP_ENABLED[$GROUP]:-no}, start ${EXTRA_GROUP_START[$GROUP]}°C, critical ${EXTRA_GROUP_CRITICAL[$GROUP]:-}°C"
+    done
+    if (( ${#EXTRA_ZONE_NAMES[@]} > 0 )); then
+      echo ""
+      echo "Fan zones now:"
+      write_fan_zones_section | sed -n '/^\[zone /,$p' | sed '/^$/d; s/^/  /'
+    fi
+  fi
+  local LATEST_MAP=""
+  for KEY in "$MAP_DIRECTORY"/fan-map-*.txt; do
+    [ -f "$KEY" ] && LATEST_MAP=$KEY
+  done
+  if [ -n "$LATEST_MAP" ]; then
+    echo ""
+    echo "Latest fan map ($(basename "$LATEST_MAP")):"
+    sed 's/^/  /' "$LATEST_MAP"
+  else
+    echo ""
+    echo "No fan map yet."
+  fi
+}
+
+# --- fan-setup --check ----------------------------------------------------------------------------
+# Reads everything this fork depends on and says, line by line, whether it is right. Changes nothing
+
+function check_line() {
+  printf "  %-4s %s\n" "$1" "$2"
+}
+
+function check_setup() {
+  local PROBLEMS=0 MODEL FANS AGE GROUP ID PRESENT ENABLED MISSING BAYS=0 NOW
+  echo "Checking this container's setup (nothing is changed):"
+  MODEL=$(this_server_model)
+  if [ -n "$MODEL" ]; then check_line OK "server: $MODEL"
+  else check_line "--" "server model unknown (/sys/class/dmi/id/product_name is not readable)"; fi
+
+  FANS=$(count_idrac_fans)
+  if (( FANS >= 2 && FANS <= 16 )); then
+    check_line OK "iDRAC answers and reports $FANS fans"
+  elif (( FANS == 0 )); then
+    check_line "!!" "the iDRAC did not answer or reports no fans : check IDRAC_HOST, IDRAC_USERNAME and IDRAC_PASSWORD"
+    PROBLEMS=$(( PROBLEMS + 1 ))
+  else
+    check_line "--" "the iDRAC reports $FANS fans : zones, the bias and fan tests need 2 to 16"
+  fi
+
+  if is_extra_devices_enabled; then check_line OK "EXTRA_DEVICES=true"
+  else check_line "!!" "EXTRA_DEVICES is not true : the controller ignores devices.conf, zones and tests"; PROBLEMS=$(( PROBLEMS + 1 )); fi
+  if [ "${MONITORING_ONLY_MODE:-false}" == true ]; then
+    check_line "--" "MONITORING_ONLY_MODE=true : the controller logs what it would do and leaves the fans to Dell"
+  fi
+  if [ -n "${HIGH_FAN_SPEED:-}" ]; then check_line OK "fan curve: ${FAN_SPEED:-?}% to ${HIGH_FAN_SPEED}%, CPUs ${CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION:-?} to ${CPU_TEMPERATURE_THRESHOLD:-?}°C"
+  else check_line "!!" "HIGH_FAN_SPEED is not set : there is no curve, so devices and zones can't raise the fans"; PROBLEMS=$(( PROBLEMS + 1 )); fi
+
+  if [ -d "$UNRAID_EMHTTP" ]; then
+    AGE=$(unraid_disks_age)
+    if [ -z "$AGE" ]; then
+      check_line "!!" "$UNRAID_EMHTTP is mapped but has no disks.ini : map the host's /var/local/emhttp there"; PROBLEMS=$(( PROBLEMS + 1 ))
+    elif (( AGE <= EXTRA_DEVICES_UNRAID_MAX_AGE )); then
+      check_line OK "Unraid drive readings, ${AGE}s old"
+    else
+      check_line "!!" "Unraid drive readings are ${AGE}s old (more than ${EXTRA_DEVICES_UNRAID_MAX_AGE}s) : drive temperatures are not trusted"; PROBLEMS=$(( PROBLEMS + 1 ))
+    fi
+  else
+    check_line "--" "no Unraid readings at $UNRAID_EMHTTP : hard drives can't be read (expected off Unraid)"
+  fi
+
+  if ! load_devices_conf 2> /dev/null; then
+    check_line "!!" "no $DEVICES_CONF yet : run fan-setup"
+    PROBLEMS=$(( PROBLEMS + 1 ))
+  else
+    for GROUP in $EXTRA_DEVICE_GROUPS; do
+      PRESENT=0; MISSING=""
+      for ID in "${EXTRA_DEVICE_IDS[@]}"; do
+        [ "${EXTRA_DEVICE_GROUP[$ID]}" == "$GROUP" ] || continue
+        if [ "${EXTRA_DEVICE_STATUS[$ID]:-present}" == present ]; then
+          PRESENT=$(( PRESENT + 1 ))
+          [ -n "${EXTRA_DEVICE_BAY[$ID]:-}" ] && BAYS=$(( BAYS + 1 ))
+        else
+          MISSING+="${MISSING:+, }${EXTRA_DEVICE_NAME[$ID]%% (*}"
+        fi
+      done
+      (( PRESENT > 0 )) || [ -n "$MISSING" ] || continue
+      ENABLED=${EXTRA_GROUP_ENABLED[$GROUP]:-no}
+      if [ "$ENABLED" == yes ]; then
+        check_line OK "$(extra_device_group_title "$GROUP"): $PRESENT found, drive the fans from ${EXTRA_GROUP_START[$GROUP]}°C, critical ${EXTRA_GROUP_CRITICAL[$GROUP]}°C"
+      else
+        check_line "--" "$(extra_device_group_title "$GROUP"): $PRESENT found, watched only (enable them with fan-setup)"
+      fi
+      if [ -n "$MISSING" ]; then
+        check_line "!!" "  missing: $MISSING : a missing enabled device raises the fans ; fan-setup --rescan marks it, or delete its section"
+        PROBLEMS=$(( PROBLEMS + 1 ))
+      fi
+    done
+    if (( BAYS > 0 )); then check_line OK "$BAYS drives report their bay"
+    else check_line "--" "no drive reports a bay : zones can still name drives with devices ="; fi
+
+    # The zones as the controller would take them, with this server's fan count
+    EXTRA_DEVICES_FAN_RPM_SENSORS=$FANS
+    EXTRA_DEVICES_NUMBER_OF_FANS=0
+    (( FANS >= 2 && FANS <= 16 )) && EXTRA_DEVICES_NUMBER_OF_FANS=$FANS
+    LINE_INTERPOLATION_ENABLED=false
+    [ -n "${HIGH_FAN_SPEED:-}" ] && LINE_INTERPOLATION_ENABLED=true
+    PER_FAN_SPEEDS_REFUSED=false
+    if (( ${#EXTRA_ZONE_NAMES[@]} > 0 )); then
+      local ZONES_TEXT
+      ZONES_TEXT=$(start_fan_zones)
+      if [[ "$ZONES_TEXT" == *"Ignored"* ]]; then
+        check_line "!!" "fan zones:"; PROBLEMS=$(( PROBLEMS + 1 ))
+      else
+        check_line OK "fan zones:"
+      fi
+      echo "$ZONES_TEXT" | sed '1d; s/^/       /'
+      [[ "$ZONES_TEXT" == "Fan zones: Ignored"* ]] && echo "       ${ZONES_TEXT#Fan zones: }"
+    else
+      check_line "--" "no fan zones : every enabled device drives every fan"
+    fi
+
+    NOW=$(extra_devices_now)
+    if [ "$FAN_TEST_ENABLED" == yes ] && [[ "$FAN_TEST_ENDS" =~ ^[0-9]+$ ]] && (( FAN_TEST_ENDS > NOW )); then
+      check_line "--" "a fan test is running ($(describe_fan_test)) : fan-test off ends it"
+    fi
+  fi
+
+  local -a MATCHES=()
+  mapfile -t MATCHES < <(matching_profiles "$MODEL" "$FANS")
+  if (( ${#MATCHES[@]} > 0 )); then check_line "--" "profiles for this model: ${MATCHES[*]} (fan-setup --load-profile <name>)"
+  else check_line "--" "no profile for this model yet : see fan-setup --ai-prompt and PROFILE-GUIDE.md"; fi
+
+  echo ""
+  if (( PROBLEMS == 0 )); then
+    echo "No problems found. To check that single fans can be set : fan-setup --check fans"
+  else
+    echo "$PROBLEMS to fix (the lines marked !!)."
+  fi
+  (( PROBLEMS == 0 ))
+}
+
+# Every fan's RPM, "9360 9360 ..." in fan order
+function read_fan_rpms() {
+  map_ipmitool sdr type fan 2>/dev/null | awk -F'|' '/RPM/ { split($5, A, " "); printf "%s ", A[1] }'
+}
+
+CHECK_FANS_WAIT_SECONDS="${CHECK_FANS_WAIT_SECONDS:-120}"
+
+# "fan-setup --check fans" : raises fan 1 for a short test through the running controller, and says
+# whether fan 1 sped up more than the others. It shows the iDRAC takes single-fan commands and that the
+# controller applies them
+function check_fans() {
+  load_devices_conf || { echo "No $DEVICES_CONF yet : run fan-setup first"; return 1; }
+  local NOW
+  NOW=$(extra_devices_now)
+  if [ "$FAN_TEST_ENABLED" == yes ] && [[ "$FAN_TEST_ENDS" =~ ^[0-9]+$ ]] && (( FAN_TEST_ENDS > NOW )); then
+    echo "A fan test is running ($(describe_fan_test)). End it with fan-test off, then check again."
+    return 1
+  fi
+  local -a BEFORE=() AFTER=()
+  read -r -a BEFORE <<< "$(read_fan_rpms)"
+  if (( ${#BEFORE[@]} < 2 )); then
+    echo "The iDRAC reports ${#BEFORE[@]} fan RPM readings : single fans can't be checked."
+    return 1
+  fi
+  echo "Raising fan 1 by 20 points for $(( CHECK_FANS_WAIT_SECONDS / 60 )) min, through the running controller..."
+  FAN_TEST_FANS=()
+  FAN_TEST_FANS[1]=+20
+  FAN_TEST_ENABLED=yes
+  FAN_TEST_ENDS=$(( NOW + CHECK_FANS_WAIT_SECONDS + 60 ))
+  write_devices_conf || return 1
+  sleep "$CHECK_FANS_WAIT_SECONDS"
+  read -r -a AFTER <<< "$(read_fan_rpms)"
+  load_devices_conf
+  FAN_TEST_ENABLED=no
+  write_devices_conf
+  local FAN RISE OTHERS_HIGHEST=0 FAN_1_RISE=0 LINE=""
+  for (( FAN = 1; FAN <= ${#BEFORE[@]}; FAN++ )); do
+    RISE=$(( ${AFTER[FAN - 1]:-0} - ${BEFORE[FAN - 1]} ))
+    LINE+="  fan $FAN: ${BEFORE[FAN - 1]} -> ${AFTER[FAN - 1]:--} RPM"$'\n'
+    if (( FAN == 1 )); then FAN_1_RISE=$RISE
+    elif (( RISE > OTHERS_HIGHEST )); then OTHERS_HIGHEST=$RISE; fi
+  done
+  printf "%s" "$LINE"
+  # 20 points is about 3000 RPM on a fan that tops out near 18000 : 1000 more than any other fan is clear
+  if (( FAN_1_RISE >= OTHERS_HIGHEST + 1000 )); then
+    echo "OK : fan 1 rose on its own. Zones, the bias and fan tests can work here. The test is off."
+    return 0
+  fi
+  echo "Fan 1 did not rise on its own. The test is off. Either:"
+  echo "  - the controller is not applying it : it must be running, with EXTRA_DEVICES=true and"
+  echo "    MONITORING_ONLY_MODE not true (its log says \"Test on\" when it picks a test up), or"
+  echo "  - this iDRAC refuses single-fan commands : the controller's log then says \"could not be set on"
+  echo "    its own\". Everything else works ; leave out zones and the bias."
+  return 1
+}
+
 # The test suite loads the functions above without running anything
 [ "${1:-}" == "--source-only" ] && return 0
 
@@ -655,9 +970,17 @@ case "${1:-}" in
     load_profile "${2:-}"
     exit
     ;;
+  --check)
+    if [ "${2:-}" == fans ]; then check_fans; else check_setup; fi
+    exit
+    ;;
+  --ai-prompt)
+    print_ai_prompt
+    exit
+    ;;
   "") ;;
   *)
-    echo "Usage: fan-setup [--list | --rescan | --profiles | --save-profile <name> | --load-profile <name or file> | --test ...]"
+    echo "Usage: fan-setup [--list | --rescan | --check [fans] | --profiles | --save-profile <name> | --load-profile <name or file> | --ai-prompt | --test ...]"
     exit 2
     ;;
 esac
@@ -666,6 +989,9 @@ echo "Devices this container can read:"
 print_discovered_devices
 echo ""
 rescan_extra_devices | sed 's/^/  /'
+load_devices_conf
+# Before the group questions, so they show the limits a profile brings
+offer_a_profile
 load_devices_conf
 
 NEEDS_EDITING=false
@@ -699,3 +1025,4 @@ if $NEEDS_EDITING; then
   fi
 fi
 echo "Saved $DEVICES_CONF. The controller picks it up on its next check, and only when EXTRA_DEVICES=true."
+echo "Check the whole setup with: fan-setup --check"

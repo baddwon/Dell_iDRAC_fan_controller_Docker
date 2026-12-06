@@ -1,0 +1,60 @@
+# Changelog : the extra-devices fork
+
+What changed in this fork of tigerblue77's controller, newest first, on the `extra-devices` branch and its image `ghcr.io/baddwon/dell_idrac_fan_controller:extra-devices`. Why each change was made is in [DECISIONS.md](DECISIONS.md). The stock controller's own history is in its GitHub releases.
+
+**Upgrading** means: pull the image, recreate the container. Anything else an entry needs is under **To upgrade**.
+
+## Unreleased
+
+### Added
+- [GETTING-STARTED.md](GETTING-STARTED.md): a step-by-step path from install to fan zones, with what you should see at each step.
+- An Unraid template, [`unraid/`](unraid/README.md), that starts in monitoring-only mode.
+- This changelog.
+- `fan-setup` offers a matching profile on its first run (same model and fan count), and says how to build one when none fits.
+- `fan-setup --check`: a read-only check of the setup, line by line, with what to fix. `fan-setup --check fans` raises fan 1 for 2 minutes to prove single fans can be set.
+- `fan-setup --ai-prompt`: one block to paste into an AI assistant, with this server's fans, sensors and devices (no serial numbers), to have it write a profile.
+- [`tools/map-server.sh`](tools/map-server.sh): a read-only inventory of the host (slots, cards, drives and bays) for writing a profile.
+
+## 2026-12-06 : fan zones
+
+### Added
+- **Fan zones** (`234f032`): `[zone <name>]` sections in `devices.conf` name some fans and what sits in front of them (drive bays, devices, CPUs). A zone's hottest member raises only the zone's fans, and anything in no zone drives every fan as before. A zone can carry its own bias. No fan runs more than 30 points below the fastest. See [Fan zones](README.md#fan-zones).
+- Drive bays: a rescan records each drive's `bay` from its SAS controller, and `fan-setup --list` shows a BAY column.
+- Profiles carry zones. Loading a profile with zones replaces the zones in `devices.conf`.
+- The status page has a zones table.
+
+### Changed
+- The R730xd profile uses zones from its fan map, and sets `FAN_SPEED_BIAS = 0`. Only its rear-left zone keeps a bias (10).
+
+### Fixed
+- A note from extra devices (such as a device starting to drive the fans) was lost when the controller wrote its own comment on the same check. It now shows on the next check.
+
+### To upgrade
+- `docker exec <container> fan-setup --rescan`, so `devices.conf` gets each drive's bay.
+- R730xd with the shipped profile: `fan-setup --load-profile dell-r730xd-12lff-flexbay`, then recreate the container with `FAN_SPEED_BIAS=0` (and without `FAN_SPEED_BIAS_SIDE` and `FAN_SPEED_BIAS_SPLIT`).
+
+## 2026-12-05 : fan tests, fan map, profiles, status page
+
+### Added
+- **Fan test** (`6b3edfb`): `fan-test on fan 4 +20 for 30` nudges or holds single fans on top of the curve, and ends on its own. `fan-test off` ends it now.
+- **Fan map** (`6b3edfb`): `fan-test map` raises fans one by one, then in neighbouring sets, for about 4 hours, and reports which fans cool each device.
+- **Server profiles** (`9c5bc13`): `fan-setup --profiles`, `--save-profile` and `--load-profile`, the shipped `dell-r730xd-12lff-flexbay` profile, and [PROFILE-GUIDE.md](PROFILE-GUIDE.md) with an AI prompt.
+- **Status page** (`9c5bc13`): `STATUS_PAGE=<file>` rewrites a self-refreshing HTML page every check.
+- [DECISIONS.md](DECISIONS.md) (`9c5bc13`).
+- **Fan speed bias** (`83eaabd`, simplified in `500bdf9`): `FAN_SPEED_BIAS`, `FAN_SPEED_BIAS_SIDE` and `FAN_SPEED_BIAS_SPLIT` run one end of the chassis faster while cool, fading out half way up the curve.
+- One temperature column per device group in the log (`45e8db6`).
+
+### Changed
+- Fan tests ease off half way up the curve: past half way from start to critical, a test can no longer hold a fan below the curve, and the fan map stops (`edbd054`).
+- The R730xd profile holds the fan map's measured results (`59f8b62`) and the front bay order, which counts down the columns (`d8a7b52`).
+
+### To upgrade
+- `FAN_SPEED_BIAS` takes one number now (`500bdf9`). The first version's list of numbers per fan (`20,15,10,0,0,0`) stops the container with an error: use `FAN_SPEED_BIAS=20` with `FAN_SPEED_BIAS_SIDE` and `FAN_SPEED_BIAS_SPLIT`.
+
+## 2026-12-04 : extra devices
+
+### Added
+- **Extra devices** (`2f8b92d`): with `EXTRA_DEVICES=true`, drives (on Unraid), NVMe drives and GPUs drive the same fan curve as the CPUs, each against its own start and critical temperatures. A device at critical hands the fans to Dell. Fans come down slowly. A missing device raises the fans. `devices.conf` and `fan-setup` set it up. `EXTRA_DEVICES=false`, the default, is the stock controller unchanged.
+
+### Fixed
+- `fan-setup` opens `nano` with a UTF-8 locale, so ° shows (`bdc6cf3`).

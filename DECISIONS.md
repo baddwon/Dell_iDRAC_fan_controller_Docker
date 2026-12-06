@@ -217,6 +217,18 @@ Dates are when the decision was made (America/Chicago).
 - **Fixed with it:** news from extra devices (a device or zone starting to drive the fans) was lost when the controller wrote its own comment in the same check, such as on the first check. It now waits for the next check.
 - **Changed:** `fan-setup --list` shows a BAY column ; discovery lines gained a ninth field, the bay.
 
+### 2026-12-06: a getting-started path, an Unraid template, a changelog
+
+- **Problem:** every feature had its own README section and tests, but nothing took a new person from install to a tuned server in order, nothing showed every mount and setting together, and nothing said what changed between versions. baddwon: "we need to work on documentation, as well as our startup scripts, and testing, and instructions for people to build this properly".
+- **Chosen:**
+  - `GETTING-STARTED.md`: eight steps, each with the command and what you should see before going on. It starts in monitoring-only mode, so a new setup can't hurt anything.
+  - `unraid/`: a template with every mount and setting, monitoring-only by default, the advanced ones under Show more settings.
+  - `CHANGELOG.md`: what changed for users, by date and commit, with upgrade steps. DECISIONS.md keeps the why.
+  - `fan-setup` offers a profile on its first run, matched by model (from `/sys/class/dmi/id/product_name`) and fan count (the iDRAC's RPM sensors; a profile that doesn't say, or an iDRAC that doesn't answer, rules nothing out). It comes before the group questions, so they show the profile's limits. When none fits, it prints the two ways to build one. baddwon asked for "guidance of fan-setup for anyone that doesnt have an initial config... using ai or giving them instructions".
+  - `fan-setup --ai-prompt`: `profiles/AI-PROMPT.md` followed by the server's facts, so a new person pastes one block instead of five command outputs. It leaves out the device IDs (they hold serial numbers) and `ipmitool fru` (serials too); the model comes from DMI.
+  - `fan-setup --check`: read-only, one line per thing the fork depends on, marked OK, `!!` (fix it) or `--` (worth knowing). It reuses `start_fan_zones` with the iDRAC's fan count, so it shows the zones exactly as the controller would take them. `--check fans` is separate because it moves a fan: it goes through the `[test]` section, so the running controller applies it with its usual safety, and it always turns the test off at the end. Comparing fan 1's rise with the others (1000 RPM clear) tells "the iDRAC takes single-fan commands and the controller applies them" from "nothing happened".
+  - `tools/map-server.sh`: the read-only host inventory used to map the R730xd, now in the repo and linted. It runs on the host because the container can't see PCIe slot names. It passes the password through `IPMI_PASSWORD` and `-E`, never on a command line.
+
 ## What each change touched
 
 Upstream base: tiger's `85731a2`.
