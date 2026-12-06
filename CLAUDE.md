@@ -27,9 +27,13 @@ either way : the other sensors, and every fan control command.
 | `functions.sh` | Every shared function (94, flat namespace, no modules). `supervisor.sh` keeps two of its own |
 | `constants.sh` | The fixed values everything else is measured against : bounds, thresholds, intervals, column widths, Redfish URIs. The raw IPMI commands are in `functions.sh` |
 | `extra_devices.sh` | Extra devices (drives, NVMe, GPUs) : discovery, `devices.conf`, and the hooks that place them on the CPU fan curve, plus the per-fan work (fan zones, `FAN_SPEED_BIAS`, the fan test) and `STATUS_PAGE`. Off unless `EXTRA_DEVICES=true`. Kept out of `functions.sh` so a fork carrying it merges upstream cleanly |
-| `fan-setup.sh` | The command (`fan-setup` in the image) a user runs inside the container (`docker exec -it`) to discover devices, answer y/n per group, and save or load server profiles. Linked as `fan-test` too, which starts, shows or ends a fan test (`fan-setup --test`), or runs an unattended fan map (`fan-test map`) |
+| `fan-setup.sh` | The command (`fan-setup` in the image) a user runs inside the container (`docker exec -it`) to discover devices, answer y/n per group, and save or load server profiles, offer a matching profile on first run, check the setup (`--check`, `--check fans`) and print an AI prompt (`--ai-prompt`, from `profiles/AI-PROMPT.md`). Linked as `fan-test` too, which starts, shows or ends a fan test (`fan-setup --test`), or runs an unattended fan map (`fan-test map`) |
 | `profiles/`, `PROFILE-GUIDE.md` | Shipped server profiles, and the guide (with an AI prompt) to write one |
 | `DECISIONS.md` | The fork's design decisions, why each was made, and what each commit touched. Update it with every change |
+| `CHANGELOG.md` | What changed for users, newest first, with upgrade steps. Update it with every user-visible change |
+| `GETTING-STARTED.md` | The step-by-step path from install to fan zones. Keep it in step with the README when a command or setting changes |
+| `tools/map-server.sh` | A read-only inventory run on the host (not in the image): PCIe slots and cards, drives and bays, for writing a profile |
+| `unraid/` | The Unraid template for the extra-devices image, and how to install it |
 | `healthcheck.sh` | `HEALTHCHECK` for the image |
 | `tests/` | The suite. See `tests/README.md`, which is thorough — read it before touching a test |
 
@@ -46,7 +50,7 @@ dependency graph.
 ./tests/run_tests.sh --list          # list them without running
 
 shellcheck -x Dell_iDRAC_fan_controller.sh functions.sh constants.sh \
-              healthcheck.sh supervisor.sh extra_devices.sh fan-setup.sh .github/*.sh \
+              healthcheck.sh supervisor.sh extra_devices.sh fan-setup.sh tools/map-server.sh .github/*.sh \
               .claude/hooks/session-start.sh   # what CI lints
 
 shellcheck -x -e SC2155,SC2034,SC2016,SC1091,SC1090 \

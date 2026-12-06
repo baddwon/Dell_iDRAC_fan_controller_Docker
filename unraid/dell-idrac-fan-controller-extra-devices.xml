@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>dell_idrac_fan_controller</Name>
+  <Repository>ghcr.io/baddwon/dell_idrac_fan_controller:extra-devices</Repository>
+  <Registry>https://github.com/baddwon/Dell_iDRAC_fan_controller_Docker/pkgs/container/dell_idrac_fan_controller</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/baddwon/Dell_iDRAC_fan_controller_Docker/issues</Support>
+  <Project>https://github.com/baddwon/Dell_iDRAC_fan_controller_Docker</Project>
+  <Overview>Dell iDRAC fan controller with extra devices: the fans follow drives, NVMe and GPUs as well as the CPUs, and fan zones cool each hot spot with the fans in front of it. Starts in monitoring-only mode: read GETTING-STARTED.md in the project, then set Monitoring only to false. Stopping the container hands the fans back to Dell.</Overview>
+  <Category>Tools: Status:Stable</Category>
+  <WebUI/>
+  <TemplateURL>https://raw.githubusercontent.com/baddwon/Dell_iDRAC_fan_controller_Docker/extra-devices/unraid/dell-idrac-fan-controller-extra-devices.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>The iDRAC's IPMI over LAN turned on (iDRAC Settings, Network, IPMI Settings), and an iDRAC user with Administrator privileges.</Requires>
+  <Config Name="iDRAC host" Target="IDRAC_HOST" Default="" Mode="" Description="The iDRAC's IP address. Use local only with the IPMI device added below (Add another Path, Port, Variable, Label or Device: Device /dev/ipmi0)." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="iDRAC user" Target="IDRAC_USERNAME" Default="root" Mode="" Description="An iDRAC user with Administrator privileges." Type="Variable" Display="always" Required="true" Mask="false">root</Config>
+  <Config Name="iDRAC password" Target="IDRAC_PASSWORD" Default="" Mode="" Description="That user's password." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Fan speed (%)" Target="FAN_SPEED" Default="30" Mode="" Description="Every fan's speed while everything is cool. 30 or more on servers with cards that have no temperature sensor." Type="Variable" Display="always" Required="true" Mask="false">30</Config>
+  <Config Name="High fan speed (%)" Target="HIGH_FAN_SPEED" Default="75" Mode="" Description="The speed at the top of the curve, just before Dell's own profile takes over. Needed for extra devices and fan zones to raise the fans gradually." Type="Variable" Display="always" Required="true" Mask="false">75</Config>
+  <Config Name="CPU curve start (°C)" Target="CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION" Default="45" Mode="" Description="CPU temperature where the fans start rising from Fan speed. Devices and zones are placed on this same curve." Type="Variable" Display="always" Required="true" Mask="false">45</Config>
+  <Config Name="CPU critical (°C)" Target="CPU_TEMPERATURE_THRESHOLD" Default="70" Mode="" Description="CPU temperature where the fans go to Dell's own profile." Type="Variable" Display="always" Required="true" Mask="false">70</Config>
+  <Config Name="Check interval" Target="CHECK_INTERVAL" Default="30" Mode="" Description="Seconds between checks, or a duration like 1m." Type="Variable" Display="always" Required="false" Mask="false">30</Config>
+  <Config Name="Monitoring only" Target="MONITORING_ONLY_MODE" Default="true" Mode="" Description="true: read and log everything, leave the fans to Dell. Set to false once the log looks right (GETTING-STARTED.md, step 4)." Type="Variable" Display="always" Required="true" Mask="false">true</Config>
+  <Config Name="Extra devices" Target="EXTRA_DEVICES" Default="true" Mode="" Description="true: drives, NVMe and GPUs drive the fans too, and fan zones, fan-test and the status page are available. false: the stock controller, unchanged." Type="Variable" Display="always" Required="true" Mask="false">true</Config>
+  <Config Name="Time zone" Target="TZ" Default="America/Chicago" Mode="" Description="For the log's times. Works with the zoneinfo path below." Type="Variable" Display="always" Required="false" Mask="false">America/Chicago</Config>
+  <Config Name="Settings (devices.conf, profiles, fan maps)" Target="/config" Default="/mnt/user/appdata/dell_idrac_fan_controller" Mode="rw" Description="devices.conf, saved profiles and fan map results." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/dell_idrac_fan_controller</Config>
+  <Config Name="Unraid drive readings" Target="/unraid/emhttp" Default="/var/local/emhttp" Mode="ro" Description="Unraid's own drive temperatures, read-only. Hard and SAS drives can't be read without it." Type="Path" Display="always" Required="true" Mask="false">/var/local/emhttp</Config>
+  <Config Name="Time zone data" Target="/usr/share/zoneinfo" Default="/usr/share/zoneinfo" Mode="ro" Description="The image has no time zone data of its own: this lets the log show local time." Type="Path" Display="advanced" Required="false" Mask="false">/usr/share/zoneinfo</Config>
+  <Config Name="Status page file" Target="STATUS_PAGE" Default="" Mode="" Description="Optional: a file the controller rewrites every check as a web page, e.g. /status/fan.html. Map /status below into a web server you run (SWAG www, for one)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Status page folder" Target="/status" Default="" Mode="rw" Description="Optional: where the status page goes, e.g. /mnt/user/appdata/swag/www/fan." Type="Path" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Fan speed bias" Target="FAN_SPEED_BIAS" Default="" Mode="" Description="Optional, 0 to 30: extra points for the fans at one end while cool. Fan zones with a bias line usually do this better." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

@@ -333,6 +333,8 @@ The boolean parameters above accept **only the lowercase literals `true` and `fa
 <!-- EXTRA DEVICES -->
 ## Extra devices (drives, NVMe, GPUs)
 
+New to this? [GETTING-STARTED.md](GETTING-STARTED.md) takes you from install to fan zones step by step, and on Unraid the template in [`unraid/`](unraid/README.md) sets it all up. This section is the reference. What changed between versions is in [CHANGELOG.md](CHANGELOG.md).
+
 Off by default. With `EXTRA_DEVICES=true` the container also reads the temperature of other devices and lets the hottest one, measured against its own limits, drive the same fan curve the CPUs drive. There is still **one fan curve**: each device has a **start** and a **critical** temperature, the same two points as `CPU_TEMPERATURE_THRESHOLD_TO_START_LINE_INTERPOLATION` and `CPU_TEMPERATURE_THRESHOLD`, and a device halfway between its own two points moves the fans exactly as a CPU halfway between the CPU points would. The CPU always has the last word: whichever is hotter on that scale wins.
 
 - A device above its **critical** temperature hands the fans back to Dell's default profile, exactly like an overheating CPU, and shows in the Comment column.
@@ -475,7 +477,7 @@ Then open `https://<your SWAG site>/fan/fan.html`. You can also open the file st
 
 ### Server profiles
 
-A profile is a shareable file with a tested setup for one kind of server: the curve, the bias, the group limits and the fan zones, with notes on what was tested. One comes with the image (`dell-r730xd-12lff-flexbay`). Save yours with `fan-setup --save-profile`, load one with `fan-setup --load-profile`. [PROFILE-GUIDE.md](PROFILE-GUIDE.md) explains the format, how to find which fans cool what, and has a prompt you can paste into an AI assistant to have it write a profile for your server.
+On its first run, `fan-setup` offers any profile made on the same model with the same number of fans, and says how to build one when there is none. A profile is a shareable file with a tested setup for one kind of server: the curve, the bias, the group limits and the fan zones, with notes on what was tested. One comes with the image (`dell-r730xd-12lff-flexbay`). Save yours with `fan-setup --save-profile`, load one with `fan-setup --load-profile`. [PROFILE-GUIDE.md](PROFILE-GUIDE.md) explains the format, how to find which fans cool what, and has a prompt you can paste into an AI assistant to have it write a profile for your server.
 
 ### Commands
 
@@ -484,6 +486,9 @@ A profile is a shareable file with a tested setup for one kind of server: the cu
 | `docker exec -it <container> fan-setup` | Interactive setup: y/n per group |
 | `docker exec <container> fan-setup --list` | Show every device found, with its temperature, published limit and drive bay |
 | `docker exec <container> fan-setup --rescan` | Add new devices to `devices.conf`. Missing ones are marked, never deleted, and your edits are kept |
+| `docker exec <container> fan-setup --check` | Check the setup line by line (iDRAC, settings, Unraid readings, devices, bays, zones, profiles) and say what to fix. Changes nothing |
+| `docker exec <container> fan-setup --check fans` | Raise fan 1 for 2 minutes through the running controller and report whether it rose on its own, which zones, the bias and fan tests need |
+| `docker exec <container> fan-setup --ai-prompt` | Print a prompt for an AI assistant, with this server's fans, sensors and devices (no serial numbers), to have it write a profile |
 | `docker exec <container> fan-setup --profiles` | List the server profiles you saved and the ones in the image |
 | `docker exec <container> fan-setup --save-profile <name>` | Save your setup as a profile in `/config/profiles/` |
 | `docker exec <container> fan-setup --load-profile <name>` | Apply a profile's group limits and fan zones, and print its container settings |
