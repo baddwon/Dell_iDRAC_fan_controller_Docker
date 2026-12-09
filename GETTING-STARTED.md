@@ -1,6 +1,6 @@
 # Getting started with extra devices and fan zones
 
-This walks you from nothing to a server whose fans follow its drives, NVMe and GPU as well as its CPUs, with each hot spot cooled by the fans in front of it. Do the steps in order. Each one says what you should see before you go on. The [README](README.md) has the details of every setting, and [DECISIONS.md](DECISIONS.md) says why things work the way they do.
+This walks you from nothing to a server whose fans follow its drives, NVMe and GPU as well as its CPUs, with each hot spot cooled by the fans in front of it. Do the steps in order. Each one says what you should see before you go on. [EXTRA-DEVICES.md](EXTRA-DEVICES.md) has the details of every setting the fork adds, tiger's part of the [README](README.md#tiger-readme) covers the controller itself, and [DECISIONS.md](DECISIONS.md) says why things work the way they do.
 
 Left and right always mean as you face the **front** of the server, with air flowing front to rear.
 
@@ -49,7 +49,7 @@ What each part is for:
 | `/config` | Where the settings files (`server.conf`, `groups.conf`, `fans.conf`, `devices.list`), saved profiles and fan map results live |
 | `/var/local/emhttp` (read-only) | Unraid's drive readings. Leave it out on other hosts |
 | `/usr/share/zoneinfo` (read-only) | So the log shows your local time. The image has no time zone data of its own |
-| `STATUS_PAGE` and `/status` | Optional: a web page rewritten every check. See [Status page](README.md#status-page) |
+| `STATUS_PAGE` and `/status` | Optional: a web page rewritten every check. See [Status page](EXTRA-DEVICES.md#status-page) |
 
 **You should see**, in `docker logs dell_idrac_fan_controller`:
 
@@ -178,7 +178,7 @@ docker exec dell_idrac_fan_controller fan-setup zone rear-left fans 1 2
 docker exec dell_idrac_fan_controller fan-setup zone rear-left bias 10     # optional: extra points at low speed
 ```
 
-That writes `server.conf` (the places) and `fans.conf` (the fans), which you can also edit by hand. The container picks them up on its next check. Leave out what the map couldn't place: anything in no zone drives every fan, as before. See [Fan zones](README.md#fan-zones) for the rules.
+That writes `server.conf` (the places) and `fans.conf` (the fans), which you can also edit by hand. The container picks them up on its next check. Leave out what the map couldn't place: anything in no zone drives every fan, as before. See [Fan zones](EXTRA-DEVICES.md#fan-zones) for the rules.
 
 **You should see**, with `fan-setup show zones`, what landed in each zone, and at the next start:
 

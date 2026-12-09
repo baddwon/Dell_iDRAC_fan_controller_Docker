@@ -36,7 +36,7 @@ A section the profile has replaces that part of the files; one it leaves out is 
 | `docker exec <container> fan-setup load-profile <name or file>` | Check a profile and copy it into the settings files, then print the settings for your container template |
 | `docker exec <container> fan-setup save-profile <name>` | Save your current setup to `/config/profiles/<name>.conf`, one file with every section |
 | `docker exec <container> fan-setup show` | Your setup now, as tables: groups, devices with their place and zone, zones, fans and slots |
-| `docker exec <container> fan-setup slot <name> <port or card>` and `fan-setup zone <name> ...` | Name slots and build zones, see the [README](README.md#fan-zones) |
+| `docker exec <container> fan-setup slot <name> <port or card>` and `fan-setup zone <name> ...` | Name slots and build zones, see the [README](EXTRA-DEVICES.md#fan-zones) |
 | `docker exec <container> fan-test on fan <N> <+X or X> for <minutes>` | Nudge or hold single fans for a while, to find which fans cool what |
 | `docker exec -d <container> fan-test map` | Test every fan and neighbouring set of fans on its own, and report which fans cool which device |
 | `docker exec <container> fan-setup check` | Check what the container sees and what is set up. `check fans` also proves single fans can be set |
@@ -196,4 +196,4 @@ Save the result as `<your appdata folder>/profiles/<name>.conf` and load it with
 
 ## Share yours
 
-If a profile works well for you, share it: open an issue or a pull request adding it under `profiles/<vendor>/<model>/`, split into the model's `base.conf` (if there isn't one yet) and a layout file, with what you tested in `[tested]`. A profile that loads cleanly may be added as it is, credited to you. It's tested only by you, so say what you checked. See [Scope and support](README.md#scope-and-support).
+If a profile works well for you, share it: open an issue or a pull request adding it under `profiles/<vendor>/<model>/`, split into the model's `base.conf` (if there isn't one yet) and a layout file, with what you tested in `[tested]`. A profile that loads cleanly may be added as it is, credited to you. It's tested only by you, so say what you checked. See [Scope and support](README.md#scope).

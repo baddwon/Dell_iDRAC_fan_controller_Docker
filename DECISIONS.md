@@ -253,11 +253,10 @@ Dates are when the decision was made (America/Chicago).
 ### 2026-12-09: scope and support, after tiger's answer
 
 - **Problem:** tiger closed the upstream idea as out of scope ([#114](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/discussions/114)). He called the fork technically sound and now sends users to it, "maintained there and not reviewed here". New visitors land on a README that reads as tiger's, with no word on what was tested or what help to expect. baddwon: write "something that covers the scope and my willingness to support anything more than my own hardware".
-- **Chosen:** a note at the top of the README saying whose fork this is and that it was tested on one server, plus a "Scope and support" section opening the extra-devices part:
-  - What was tested: one R730xd, iDRAC 8 firmware 2.85, Unraid.
-  - What should work elsewhere, untested: other Dell iDRACs that take the fan commands; NVMe and Intel GPU temperatures from `/sys`.
-  - What won't work: remote mode, drive temperatures outside Unraid, and NVIDIA.
-  - What support to expect: issues about that R730xd setup only; other hardware isn't supported; pull requests and profiles may be merged as they are.
+- **Chosen:** baddwon then asked for the front of the README to "point to tigers and basically say read all of his first, I am not developing his core tool or taking over", then "layout the scope and purpose of my fork... detail out the design, scope, and functions". So:
+  - `README.md` opens with the fork's front page: read tiger's first, no development or takeover of his core tool, then purpose, scope (what was tested, what should work untested, what won't work), support (the R730xd setup only; other hardware, host systems and feature requests aren't supported; pull requests and profiles may be merged as they are), design and a table of functions.
+  - Tiger's README follows, unchanged apart from the extra-devices parameter lines, which his tests need next to the others.
+  - The extra-devices reference moved out of the middle of his README into `EXTRA-DEVICES.md`.
 - PROFILE-GUIDE no longer promises that shared profiles "ship with the next release".
 - Also before tiger's answer, drive serials and drive names copied from the real server were removed from the tests and examples, and from the branch history.
 
@@ -279,6 +278,7 @@ Upstream base: tiger's `85731a2`.
 | "Add fan zones" | `[zone]` sections, drive bays, zone speeds and bias, the 30-point gap, profiles with zones, the R730xd zones | `README.md` only (docs). No change to tiger's scripts : zones work through the existing hooks |
 
 | "Five settings files" | `server.conf`, `groups.conf`, `fans.conf`, `devices.list`, `test.state` replace `devices.conf` (converted once) ; zones by place, slots by PCIe root port ; named groups ; layered profiles ; `fan-setup show`, `move`, `group`, `zone`, `slot`, `forget` ; the quieter zone comment | `README.md`, `CLAUDE.md` (docs), `Dockerfile` (the comment on `nano`). No change to tiger's scripts |
+| "Fork front page" | README opens with the fork's purpose, scope, support, design and functions, then tiger's README ; extra-devices reference moved to `EXTRA-DEVICES.md` ; drive serials and names in tests made up | `README.md` only (docs). No change to tiger's scripts |
 
 In total, tiger's two scripts carry a few dozen added lines, all of them hooks that do nothing with `EXTRA_DEVICES` off. Everything else is in our own files.
 

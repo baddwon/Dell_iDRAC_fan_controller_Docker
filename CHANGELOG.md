@@ -6,10 +6,9 @@ What changed in this fork of tigerblue77's controller, newest first, on the `ext
 
 ## Unreleased : scope and support
 
-### Added
-- A note at the top of the README, and a [Scope and support](README.md#scope-and-support) section. They cover what was tested (one R730xd, iDRAC 8, Unraid), what should work elsewhere untested, what won't work, and what support to expect. Tiger closed the upstream idea as out of scope in [#114](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/discussions/114) and points users here.
-
 ### Changed
+- **The README is now the fork's front page.** It says to read tiger's controller first, and that this fork doesn't develop or take over his core tool. It then sets out the fork's purpose, scope, support, design and functions. Tiger's README follows, as he wrote it. Tiger closed the upstream idea as out of scope in [#114](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/discussions/114) and points users here.
+- **The extra-devices reference moved to [EXTRA-DEVICES.md](EXTRA-DEVICES.md)**, so the fork's docs and tiger's no longer interleave. Links into it from the other documents were updated.
 - Drive serial numbers and drive names in the tests and examples are now made up.
 
 ## 2026-12-06 : tidier fan-setup output
@@ -21,7 +20,7 @@ What changed in this fork of tigerblue77's controller, newest first, on the `ext
 ## 2026-12-06 : simpler settings files
 
 ### Changed
-- **The settings are five plain files instead of one `devices.conf`**, each with comments at the top saying what every column means: `server.conf` (fans, bays, slots, zones), `groups.conf` (one line per group: `hdd = yes 40 55`), `fans.conf` (one line per zone: `rear-left = fans 1 2 : bias 10`), `devices.list` (one line per device) and `test.state` (a running fan test). See [The settings files](README.md#the-settings-files). The controller keeps them in memory and reads them again only when one changes. A line that makes no sense is left out and named in the log and by `fan-setup check`, instead of being read as a wrong number.
+- **The settings are five plain files instead of one `devices.conf`**, each with comments at the top saying what every column means: `server.conf` (fans, bays, slots, zones), `groups.conf` (one line per group: `hdd = yes 40 55`), `fans.conf` (one line per zone: `rear-left = fans 1 2 : bias 10`), `devices.list` (one line per device) and `test.state` (a running fan test). See [The settings files](EXTRA-DEVICES.md#the-settings-files). The controller keeps them in memory and reads them again only when one changes. A line that makes no sense is left out and named in the log and by `fan-setup check`, instead of being read as a wrong number.
 - **Zones are places**: `rear-left = bays 12 13, slot 6, cpu 1` in `server.conf`. A card is found by its **slot**, through the CPU port (PCIe root port) it hangs off, which discovery now records for every card. A drive or card moved to another bay or slot moves to that place's zone on the next rescan. Device names still work for anything with no bay or slot.
 - **Groups have names of your own**: `fan-setup group array2 yes 38 50`, then `fan-setup move bays 0-3 to array2`. `: model ST600*` in a group's line puts new devices of that model in it on a rescan. `hdd`, `nvme`, `gpu` and `other` always exist, and the log's group columns stay one per type.
 - **Profiles have two layers**: `profiles/<vendor>/<model>/base.conf` (what every server of a model shares: fans and slots) and a layout file per build (bays, zones, zone fans, groups, settings). The R730xd profile is now `dell/r730xd/12lff-flexbay` (or just `12lff-flexbay`). Loading a profile copies it into the settings files, keeping any group it doesn't name. A saved profile is one file with every section. See [PROFILE-GUIDE.md](PROFILE-GUIDE.md).
@@ -50,7 +49,7 @@ What changed in this fork of tigerblue77's controller, newest first, on the `ext
 ## 2026-12-06 : fan zones
 
 ### Added
-- **Fan zones** (`234f032`): `[zone <name>]` sections in `devices.conf` name some fans and what sits in front of them (drive bays, devices, CPUs). A zone's hottest member raises only the zone's fans, and anything in no zone drives every fan as before. A zone can carry its own bias. No fan runs more than 30 points below the fastest. See [Fan zones](README.md#fan-zones).
+- **Fan zones** (`234f032`): `[zone <name>]` sections in `devices.conf` name some fans and what sits in front of them (drive bays, devices, CPUs). A zone's hottest member raises only the zone's fans, and anything in no zone drives every fan as before. A zone can carry its own bias. No fan runs more than 30 points below the fastest. See [Fan zones](EXTRA-DEVICES.md#fan-zones).
 - Drive bays: a rescan records each drive's `bay` from its SAS controller, and `fan-setup --list` shows a BAY column.
 - Profiles carry zones. Loading a profile with zones replaces the zones in `devices.conf`.
 - The status page has a zones table.

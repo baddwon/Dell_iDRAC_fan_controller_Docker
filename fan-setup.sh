@@ -1497,7 +1497,7 @@ function check_fans() {
 
 readonly USAGE="Usage: fan-setup [show [what] | move ... to <group> | group ... | zone ... | slot ... | forget <device>
                  | list | rescan | check [fans] | profiles | load-profile <name> | save-profile <name>
-                 | ai-prompt | test ...]   (see the top of fan-setup.sh, or README.md)"
+                 | ai-prompt | test ...]   (see the top of fan-setup.sh, or EXTRA-DEVICES.md)"
 COMMAND="${1:-}"
 (( $# > 0 )) && shift
 case "${COMMAND#--}" in

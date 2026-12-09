@@ -31,7 +31,9 @@ either way : the other sensors, and every fan control command.
 | `profiles/`, `PROFILE-GUIDE.md` | Shipped server profiles, as `<vendor>/<model>/base.conf` (what the model shares) plus one file per layout that names it with `base =`, and the guide (with an AI prompt) to write one. Only `fan-setup` reads them |
 | `DECISIONS.md` | The fork's design decisions, why each was made, and what each commit touched. Update it with every change |
 | `CHANGELOG.md` | What changed for users, newest first, with upgrade steps. Update it with every user-visible change |
-| `GETTING-STARTED.md` | The step-by-step path from install to fan zones. Keep it in step with the README when a command or setting changes |
+| `README.md` | The fork's front page (purpose, scope, support, design, functions), then tiger's README for the core controller, kept as he wrote it apart from the extra-devices parameters |
+| `EXTRA-DEVICES.md` | The reference for everything the fork adds: settings files, zones, fan test and map, status page, profiles, commands |
+| `GETTING-STARTED.md` | The step-by-step path from install to fan zones. Keep it in step with EXTRA-DEVICES.md when a command or setting changes |
 | `tools/map-server.sh` | A read-only inventory run on the host (not in the image): PCIe slots and cards, drives and bays, for writing a profile |
 | `unraid/` | The Unraid template for the extra-devices image, and how to install it |
 | `healthcheck.sh` | `HEALTHCHECK` for the image |
