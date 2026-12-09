@@ -889,10 +889,10 @@ function test_a_fan_map_suggests_the_fewest_fans_that_do_most_of_the_work() {
 
   local -r REPORT=$(map_report 6 30 30 8 "1|0 -5 -30 -2" "2|0 -2 -10 -1" "1 2|0 -8 -35 -3")
 
-  assert_contains "$REPORT" "flex1            fans 1        (-3.0 °C ; the best was -3.5 °C with fans 1-2)"
+  assert_contains "$REPORT" "flex1              fans 1        (-3.0 °C ; the best was -3.5 °C with fans 1-2)"
   assert_contains "$REPORT" "exhaust            no set of fans moved it 1 °C or more"
   assert_contains "$REPORT" "cache              no set of fans moved it 1 °C or more"
-  assert_contains "$REPORT" "flex1               -3.0    -1.0    -3.5"
+  assert_contains "$REPORT" "flex1                 -3.0    -1.0    -3.5"
 }
 
 function test_fan_test_map_plans_and_runs_through_the_test_switch() {
@@ -1335,7 +1335,7 @@ function test_slots_and_zones_are_set_by_name_and_place() {
   assert_contains "$(run_fan_setup show slots)" "no slot  0000:84:00.0                 i915 (0000:84:00.0)"
   assert_contains "$(run_fan_setup show fans)" "fan 2   rear-left +10"
   local -r DEVICES=$(run_fan_setup show devices)
-  assert_contains "$DEVICES" "flex2            hdd   hdd        bay 12" "the name column fits the longest name"
+  assert_contains "$DEVICES" "flex2               hdd   hdd        bay 12" "the name column fits the longest name"
   assert_contains "$DEVICES" "i915 (0000:84:00.0) gpu   gpu" "the longest name keeps its row in line"
 
   assert_contains "$(run_fan_setup zone rear-left delete)" "Deleted zone rear-left"

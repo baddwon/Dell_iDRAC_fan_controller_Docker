@@ -401,7 +401,7 @@ The columns are: use (`yes` raises the fans, `no` only watches), start °C, crit
 
 ```
 # name   | type | group   | bay | port         | limit | status  | own         | id              | model       | source
-flex1  | hdd  | flexbay |  13 |              |    60 | present |             | serial:TESTSAS1 | ST600MM0006 | unraid
+flex1    | hdd  | flexbay |  13 |              |    60 | present |             | serial:TESTSAS1 | ST600MM0006 | unraid
 cache    | nvme | nvme    |     | 0000:00:02.3 |    79 | present |             | serial:TEST...  | INTEL SS... | hwmon
 ```
 
