@@ -2,6 +2,14 @@
 
 # Dell iDRAC fan controller Docker image
 
+> [!IMPORTANT]
+> **This is baddwon's fork, branch `extra-devices`.** It adds drive, NVMe and GPU temperatures, fan zones and setup tools to [tigerblue77's controller](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker). Tiger decided these features are out of scope for his project ([#114](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/discussions/114)), so they live here, unreviewed by him. Don't take questions about the fork to his repository.
+>
+> **Tested on one server only:** a Dell PowerEdge R730xd, iDRAC 8 (firmware 2.85), on Unraid. It's shared as is, in case it helps someone. See [Scope and support](#scope-and-support) before you use it.
+>
+> With `EXTRA_DEVICES=false` (the default), it behaves exactly like tiger's controller, and everything below the next line is his.
+
+
 **❤️ This project now has a Sponsor button.** It stays free and open source, and always will.
 If it has made your server(s) quieter, you can [thank me by sponsoring me](https://github.com/sponsors/tigerblue77). Thank you 🙏
 
@@ -332,6 +340,25 @@ The boolean parameters above accept **only the lowercase literals `true` and `fa
 
 <!-- EXTRA DEVICES -->
 ## Extra devices (drives, NVMe, GPUs)
+
+### Scope and support
+
+**What was tested:** one Dell PowerEdge R730xd with 2 CPUs, iDRAC 8 firmware 2.85 and Unraid. It has 12 front and 2 rear SAS/SATA bays, two U.2 NVMe drives on a PCIe carrier, an Intel Arc GPU and a NIC with no sensor. Every feature here was built and checked on that machine, and on no other.
+
+**What should work elsewhere, untested:**
+- Other Dell servers whose iDRAC accepts tiger's fan commands, including per-fan control.
+- NVMe and Intel GPU temperatures on any Linux host, read from `/sys`.
+
+**What won't work:**
+- Remote mode (`IDRAC_HOST` pointing at another server). Device temperatures come from the machine the container runs on.
+- SATA/SAS drive temperatures outside Unraid. They're read from Unraid's own state, not with smartctl.
+- NVIDIA GPU temperatures.
+
+**Support:**
+- Issues about the R730xd setup above are welcome, and I'll look at them when I can.
+- Other hardware, other host systems and feature requests aren't supported. I can't test what I don't own.
+- Pull requests and shared profiles may be merged as they are, if they're clear and the tests pass. Nothing more is promised.
+- If it misbehaves on your server, set `EXTRA_DEVICES=false`, or go back to tiger's image.
 
 New to this? [GETTING-STARTED.md](GETTING-STARTED.md) takes you from install to fan zones step by step, and on Unraid the template in [`unraid/`](unraid/README.md) sets it all up. This section is the reference. What changed between versions is in [CHANGELOG.md](CHANGELOG.md).
 

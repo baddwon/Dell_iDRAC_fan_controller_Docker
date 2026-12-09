@@ -250,6 +250,17 @@ Dates are when the decision was made (America/Chicago).
   - **Every `fan-setup` command works without `--`**, so the new commands (`show`, `move`, ...) and the old ones (`--check`, `--rescan`) read the same way. The old spellings keep working.
 - **Also changed with it:** the log's comment about zones now compares what drives each zone without the temperature, so "flex1 45°C drives rear-left" and "flex1 46°C drives rear-left" are the same news and only the first is logged. `read_trimmed` checks that a file exists before reading it, so a missing `/sys` file no longer prints a shell error.
 
+### 2026-12-09: scope and support, after tiger's answer
+
+- **Problem:** tiger closed the upstream idea as out of scope ([#114](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/discussions/114)). He called the fork technically sound and now sends users to it, "maintained there and not reviewed here". New visitors land on a README that reads as tiger's, with no word on what was tested or what help to expect. baddwon: write "something that covers the scope and my willingness to support anything more than my own hardware".
+- **Chosen:** a note at the top of the README saying whose fork this is and that it was tested on one server, plus a "Scope and support" section opening the extra-devices part:
+  - What was tested: one R730xd, iDRAC 8 firmware 2.85, Unraid.
+  - What should work elsewhere, untested: other Dell iDRACs that take the fan commands; NVMe and Intel GPU temperatures from `/sys`.
+  - What won't work: remote mode, drive temperatures outside Unraid, and NVIDIA.
+  - What support to expect: issues about that R730xd setup only; other hardware isn't supported; pull requests and profiles may be merged as they are.
+- PROFILE-GUIDE no longer promises that shared profiles "ship with the next release".
+- Also before tiger's answer, drive serials and drive names copied from the real server were removed from the tests and examples, and from the branch history.
+
 ## What each change touched
 
 Upstream base: tiger's `85731a2`.

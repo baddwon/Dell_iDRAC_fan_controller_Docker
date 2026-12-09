@@ -196,4 +196,4 @@ Save the result as `<your appdata folder>/profiles/<name>.conf` and load it with
 
 ## Share yours
 
-If a profile works well for you, share it: open an issue or a pull request adding it under `profiles/<vendor>/<model>/`, split into the model's `base.conf` (if there isn't one yet) and a layout file, with what you tested in `[tested]`. Profiles that work for several people ship with the next release.
+If a profile works well for you, share it: open an issue or a pull request adding it under `profiles/<vendor>/<model>/`, split into the model's `base.conf` (if there isn't one yet) and a layout file, with what you tested in `[tested]`. A profile that loads cleanly may be added as it is, credited to you. It's tested only by you, so say what you checked. See [Scope and support](README.md#scope-and-support).

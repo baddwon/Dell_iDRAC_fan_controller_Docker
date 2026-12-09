@@ -4,7 +4,15 @@ What changed in this fork of tigerblue77's controller, newest first, on the `ext
 
 **Upgrading** means: pull the image, recreate the container. Anything else an entry needs is under **To upgrade**.
 
-## Unreleased : tidier fan-setup output
+## Unreleased : scope and support
+
+### Added
+- A note at the top of the README, and a [Scope and support](README.md#scope-and-support) section. They cover what was tested (one R730xd, iDRAC 8, Unraid), what should work elsewhere untested, what won't work, and what support to expect. Tiger closed the upstream idea as out of scope in [#114](https://github.com/tigerblue77/Dell_iDRAC_fan_controller_Docker/discussions/114) and points users here.
+
+### Changed
+- Drive serial numbers and drive names in the tests and examples are now made up.
+
+## 2026-12-06 : tidier fan-setup output
 
 ### Fixed
 - `fan-setup show devices`: the name column is as wide as the longest name (a GPU's name carries its PCI address), and temperatures line up whether a device shows °C or "idle".
